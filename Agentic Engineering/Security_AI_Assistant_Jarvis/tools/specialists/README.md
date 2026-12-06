@@ -1,7 +1,10 @@
 # Specialist prompts
 
 Each folder here holds the system prompt for one Jarvis specialist, named for what it does (`edr`, `idp`,
-`productivity_suite`, `email_security`, `brand_protection`, `insider_risk`, `web_research`), never for a product.
+`productivity_suite`, `email_security`, `brand_protection`, `insider_risk`, `cloud_security`, `source_code`,
+`app_review`, `web_research`), never for a product. `app_review` has no domain of its own: it uses the EDR adapter's
+application inventory, device lookup and telemetry query, so its optional addendum is keyed on the EDR provider
+(`app_review/providers/<EDR_PROVIDER>.md`, for example the exact telemetry query for "did this app run").
 
 ## How a prompt is composed
 
@@ -14,7 +17,8 @@ The server (`tools/app/server.py`) builds a specialist's system prompt at startu
    `org.env`). If the file exists, it is appended after the domain prompt; if not, the domain prompt stands alone.
 
 Both files are rendered with `{{NAME}}` placeholders from `tools/app/org.py`. The allowed names are `ORG_NAME`,
-`ORG_EMAIL_DOMAIN`, `ORG_EMAIL_DOMAINS`, `ORG_DOMAINS`, `ORG_SECURITY_TEAM` and `ALERT_BOT_NAME`. An unknown
+`ORG_EMAIL_DOMAIN`, `ORG_EMAIL_DOMAINS`, `ORG_DOMAINS`, `ORG_SECURITY_TEAM`, `ALERT_BOT_NAME` and
+`SANCTIONED_AI_TOOLS`. An unknown
 placeholder fails at startup.
 
 ## What belongs where

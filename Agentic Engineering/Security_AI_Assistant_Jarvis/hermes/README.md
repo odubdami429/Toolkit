@@ -27,11 +27,14 @@ literal (no quotes).
 | `JARVIS_ALERT_BOT_NAME` | How prompts name the alert pipeline ("alert bot") |
 | `JARVIS_SECURITY_GROUP` | Slack user group (`S…`) tagged on alerts that need a person and invited to new channels. Required |
 | `JARVIS_SECURITY_GROUP_FALLBACK` | User IDs invited when the group can't be read (empty: channel creation refuses in that case) |
-| `<PREFIX>_PROVIDER` | One per domain (`EDR`, `IDP`, `SUITE`, `EMAIL_SECURITY`, `BRAND_PROTECTION`, `INSIDER_RISK`, `TICKETING`, `ENTERPRISE_SEARCH`): the adapter key registered in `tools/app/providers/__init__.py` (`example` = the shipped skeleton, which answers `not_implemented`; or your own). Empty or `none` disables the domain; an unknown key stops jarvis-tools at startup. See [Domains and adapters](#domains-and-adapters) |
+| `<PREFIX>_PROVIDER` | One per domain (`EDR`, `IDP`, `SUITE`, `EMAIL_SECURITY`, `BRAND_PROTECTION`, `INSIDER_RISK`, `TICKETING`, `ENTERPRISE_SEARCH`, `CLOUD_SECURITY`, `SOURCE_CODE`, `PAGING`): the adapter key registered in `tools/app/providers/__init__.py` (`example` = the shipped skeleton, which answers `not_implemented`; or your own). Empty or `none` disables the domain; an unknown key stops jarvis-tools at startup. See [Domains and adapters](#domains-and-adapters) |
 | `<PREFIX>_BASE_URL` | The product's API origin: bare `https://` origin, fixed at startup, never taken from model input |
 | `<PREFIX>_CONSOLE_URL` | The product's web console origin. Used to recognise alert links in alert-bot posts for automatic actions; empty = recognise none |
 | other `<PREFIX>_*` | Extra non-secret settings an adapter reads (tenant or account ids, ...), documented in the adapter's module |
 | `SANCTIONED_AI_GROUPS` | Identity provider groups that sanction GenAI use (the insider risk AI-entitlement check). Exact, case-sensitive |
+| `ENTERPRISE_SEARCH_BOT_ACT_AS` | Optional service account (an email on the primary domain) that specialists search enterprise search as on alert-bot requests. Empty = off. See [Enterprise search on alert-bot requests](#enterprise-search-on-alert-bot-requests) |
+| `SOURCE_CODE_ORG` | The one code-hosting organisation every source code request is fixed to |
+| `JARVIS_SLACK_WORKSPACE_URL` | Optional Slack workspace origin (`https://<workspace>.slack.com`), for the thread link in on-call pages |
 
 ### 2. `managed/.env` (Hermes only)
 
@@ -61,7 +64,8 @@ One Secrets Manager secret, a JSON object (Key/value tab). `jarvis-secrets` (Exe
 into `/run/jarvis/hermes.env` and `/run/jarvis/tools.env` (tmpfs, root 0400, deleted on stop), so security-tool
 credentials never reach the Hermes container. Every security-tool key is optional and uses the same generic names for
 every domain, where `<prefix>` is `edr`, `idp`, `suite`, `email_security`, `brand_protection`, `insider_risk`,
-`ticketing` or `enterprise_search`. Each adapter documents which of them it reads; a domain without its credentials
+`ticketing`, `enterprise_search`, `cloud_security`, `source_code` or `paging` (its `paging_api_token` is the dedicated
+on-call service's integration key). Each adapter documents which of them it reads; a domain without its credentials
 isn't offered. The start-up journal line lists, per domain, which credential fields are set (never their values).
 
 | Key | Goes to | Notes |
@@ -77,6 +81,8 @@ isn't offered. The start-up journal line lists, per domain, which credential fie
 | `jarvis_writes_enabled` | tools | `false` turns off every security-tool write tool |
 | `jarvis_auto_close_enabled` | tools | `false` turns off automatic actions on alert-bot posts |
 | `jarvis_slack_writes_enabled` | Hermes | `false` turns off `create_slack_channel` and `join_slack_channel` |
+| `jarvis_enterprise_search_bot_enabled` | tools | `false` turns off enterprise search as the service account on alert-bot requests |
+| `jarvis_paging_enabled` | tools | `false` turns off `page_security_oncall` |
 
 The bearer token between the containers and the guard's HMAC key are generated per boot, not stored in the secret.
 
@@ -136,6 +142,10 @@ offered, and `SOUL.md` tells Jarvis to say the integration isn't set up.
 | web research | `ask_web_research` | `web_search`, `web_fetch` (Anthropic server-side tools) | none |
 | `ticketing` | direct tools (no specialist) | `search_tickets`, `get_ticket_details`, `search_wiki`, `get_wiki_page_details` | `TICKETING` |
 | `enterprise_search` | direct tools (no specialist) | `enterprise_search`, `enterprise_chat`, `enterprise_read_document` | `ENTERPRISE_SEARCH` |
+| `cloud_security` | `ask_cloud_security_specialist` | `cloud_*` | `CLOUD_SECURITY` |
+| `source_code` | `ask_source_code_specialist` | `code_*` | `SOURCE_CODE` |
+| app review (EDR) | `ask_app_review_specialist` | `edr_app_hosts`, `edr_lookup_device`, `edr_query` (the EDR adapter) | `EDR` |
+| `paging` | direct tool (no specialist) | `page_security_oncall` | `PAGING` |
 
 What each specialist does:
 
@@ -147,6 +157,9 @@ What each specialist does:
 | `ask_email_security_specialist` | message search, raw message, the platform's analysis report, action status | quarantine/trash/banner/restore, block sender |
 | `ask_brand_protection_specialist` | alerts, alert search, URL scan; web, tickets/wiki, enterprise search | archive / mark taken down |
 | `ask_insider_risk_specialist` | alerts, file events, AI entitlement (via the identity provider); web, tickets/wiki, enterprise search | close one alert with a disposition and note |
+| `ask_cloud_security_specialist` | issues, vulnerability findings, inventory, cloud accounts, detections, cloud audit trail; web | none (recommends; a person acts in the console) |
+| `ask_source_code_specialist` | pull requests with redacted patches, compare, commits, files, code search, repo facts. Security engineers (`JARVIS_WRITERS`) and trigger bots only | none (recommends; a person reviews or merges) |
+| `ask_app_review_specialist` | the EDR's application inventory (which hosts have an app, last user), device lookup, telemetry query; tickets/wiki, enterprise search, web | none (blocking is done in the device management tool) |
 | `ask_web_research` | public web search/fetch | none |
 
 Jarvis also calls read-only tools directly: `search_tickets(query)`, `get_ticket_details(ticket_key)`,
@@ -154,7 +167,37 @@ Jarvis also calls read-only tools directly: `search_tickets(query)`, `get_ticket
 deployment's ticketing/wiki query language, which the adapter documents in the tool descriptions) and
 `enterprise_search`, `enterprise_chat`, `enterprise_read_document`. The enterprise search contract requires acting as
 the requester: the guard looks up the requester's work email from their Slack ID and signs it, and adapters must refuse
-anything not on the primary `ORG_EMAIL_DOMAINS` domain. Alert-bot turns have no enterprise search (a bot has no email).
+anything not on the primary `ORG_EMAIL_DOMAINS` domain. Jarvis's own enterprise search tools are off on alert-bot
+turns (a bot has no email); see below for the specialists.
+
+### Enterprise search on alert-bot requests
+
+A request the alert bot started has no person to act as. If `ENTERPRISE_SEARCH_BOT_ACT_AS` is set (an email on the
+primary domain, validated like any requester), every specialist with enterprise search tools (EDR, brand protection,
+insider risk, app review) searches as that service account on those requests, capped per request (16 searches, 3
+chats, 6 document reads) with an `enterprise_search_bot_call` audit line per call. The identity comes from
+configuration, never from the request; requester names on writes stay the bot. Review what that account can see
+before turning it on. Off: leave it empty, or secret `jarvis_enterprise_search_bot_enabled=false`; the specialists
+then run their no-enterprise-search checks.
+
+### Source code access
+
+The source code specialist reads every repository of `SOURCE_CODE_ORG`, so jarvis-tools refuses it, from the signed
+requester, to anyone but the security engineers (`JARVIS_WRITERS`) and the trigger bots (whose threat-intel posts
+start exposure hunts that look up pinned dependency versions). The adapter contract requires tokens narrowed to read
+permissions and to the one repository a call names, secret redaction in everything the model reads, and an audit
+line per token mint.
+
+### On-call paging
+
+`page_security_oncall(summary, reason, severity, details)` opens one alert on a dedicated Jarvis service in the
+on-call platform; that service's escalation policy decides who is notified (point it at a test policy first). The
+credential is that one service's integration key. The model writes only the summary, reason, details and severity:
+the requester, the Slack thread link (`JARVIS_SLACK_WORKSPACE_URL`) and the dedup key (`jarvis-<channel>-<thread_ts>`)
+come from the signed `jarvis_auth`, so a repeat in the same thread or a retry after a timeout updates the same alert.
+jarvis-tools enforces: writers only (never a trigger bot), one page per thread per hour, 3 an hour across all
+threads, a failed page frees the thread's slot, and the off switch (`jarvis_paging_enabled=false`). Logged as
+`page_call`.
 
 **Security-tool writes.** `edr_close_alert`, `edr_add_hash_exclusion`, `edr_add_hash_blocklist`,
 `edr_add_path_exclusion`, `edr_network_contain`, `edr_initiate_scan`, `idp_set_user_suspension`,
@@ -217,7 +260,8 @@ answers honestly that nothing is wired up.
   alert_post, session_key, tool_call_id, ts, sig}`, where `sig` is HMAC-SHA256 with the per-boot key over
   `tool|actor|session_key|tool_call_id|ts|actor_email|sha256_hex(alert_post)`. `alert_post` is the trigger bot's own
   unedited thread-root post (up to 20000 characters) on alert-bot calls and `""` otherwise. jarvis-tools refuses calls
-  without a valid, fresh, unused one, so specialists fail closed if the guard is missing. The guard knows no provider
+  without a valid, fresh (signed in the last 720 s, which covers a call queued behind others for most of the 660 s
+  turn deadline), unused one, so specialists fail closed if the guard is missing. The guard knows no provider
   or alert-ID format.
 - **Bot triggers.** `pre_gateway_dispatch` drops every bot message except a trigger bot in a bot channel of the
   pinned workspace, under the hourly cap.
@@ -251,6 +295,17 @@ answers honestly that nothing is wired up.
 5. Jarvis replies in the thread with the triage, tagging `<!subteam^JARVIS_SECURITY_GROUP>` only when an alert still
    needs a person. A writer can then @-mention Jarvis in the thread to act.
 
+The same path carries two more kinds of bot post, both read-only:
+
+- **Installed-apps reports** (newly seen applications on managed endpoints) go to the app review specialist, which
+  recommends block or keep and lists the hosts for apps to block. Jarvis tags the group only when an app should be
+  blocked.
+- **Threat-intel posts** (a public vulnerability-briefing feed, or a security vendor's threat-intel advisories with
+  its match counts in your tenant) start an exposure hunt (`skills/exposure-hunt/SKILL.md`). Vendor advisories aren't
+  public, so web research gets only their CVE IDs, product names and title. Jarvis tags the group only on an
+  *Affected* verdict or rising match counts. Put the threat-intel channel in `JARVIS_BOT_CHANNELS`; replies name
+  hosts, so keep its members to the security teams.
+
 To add a channel: add its ID to `JARVIS_BOT_CHANNELS`, invite Jarvis, rerun `install.sh`, restart. To turn bot
 triggers off: `SLACK_ALLOW_BOTS=none`, empty `JARVIS_TRIGGER_BOTS`, and remove the bot from `SLACK_ALLOWED_USERS`.
 
@@ -261,6 +316,8 @@ triggers off: `SLACK_ALLOW_BOTS=none`, empty `JARVIS_TRIGGER_BOTS`, and remove t
 | Security-tool writes | secret `jarvis_writes_enabled=false`, `sudo systemctl restart jarvis-tools` |
 | Automatic actions on alert posts | secret `jarvis_auto_close_enabled=false`, restart jarvis-tools |
 | Slack channel create/join | secret `jarvis_slack_writes_enabled=false`, `sudo systemctl restart jarvis-hermes` |
+| Enterprise search as the service account | secret `jarvis_enterprise_search_bot_enabled=false`, restart jarvis-tools |
+| On-call paging | secret `jarvis_paging_enabled=false`, restart jarvis-tools |
 | Bot triggers | `SLACK_ALLOW_BOTS=none` in `managed/.env`, reinstall, restart |
 | Everything | `sudo systemctl stop jarvis-hermes jarvis-tools` (130 s drain), then revoke the `xapp` token |
 
@@ -271,7 +328,10 @@ All JSON, one per line, in journald outside the containers.
 - `journalctl -t jarvis-hermes`: `jarvis_guard` = `loaded`, `pre_tool_call` (allow/block with reason and binding),
   `bot_trigger`, `alert_root`, `slack_tool`, `slack_write`, `jarvis_whoami`, `mention_ids_patched`.
 - `journalctl -t jarvis-tools`: `specialist_start`, `specialist_turn`, `tool_call`, `web_call`, `direct_call`,
-  `write_call_start`, `write_call`, `auto_action`, `auto_close_start`, `auto_close`, `refused`, `specialist_done`.
+  `write_call_start`, `write_call`, `auto_action`, `auto_close_start`, `auto_close`, `enterprise_search_bot_call`,
+  `page_call`, `refused`, `specialist_timeout`, `specialist_done`. `specialist_done` counts `tool_calls` (adapter tools
+  jarvis-tools ran), `web_calls` (searches and fetches Anthropic ran, including ones made inside code execution),
+  `code_runs` and `web_flagged`.
 
 ## What's on the host
 
@@ -283,6 +343,7 @@ All JSON, one per line, in journald outside the containers.
 | `SOUL.md` | The rendered persona |
 | `empty.env` | Mounted over the data-volume `.env`, so nothing on the volume can set env |
 | `plugins/jarvis_guard/` | The guard plugin |
+| `skills/<name>/` | Hermes skills (`SKILL.md`), mounted read-only at `/opt/jarvis/skills` (`skills.external_dirs`). Hermes lists each skill's name and description and loads the body with `skill_view`; `skill_manage` is blocked. Now: `exposure-hunt` |
 | `bin/jarvis-secrets` | Secret → per-container env files on tmpfs |
 | `bin/jarvis-preflight` | Refuses to start on loosened config, forbidden or misplaced env keys, writers outside the allowlist, credentials in `org.env`, an unrendered `SOUL.md`, planted `hooks/` or pairing entries |
 | `bin/jarvis-hermes-run`, `bin/jarvis-tools-run` | `docker run` as UID 10000 / 10001, read-only rootfs, `--cap-drop ALL`, no-new-privileges, `org.env` then the secrets env file |
@@ -328,6 +389,8 @@ All JSON, one per line, in journald outside the containers.
 - If the guard fails to load, the gateway is connected and unguarded for about a second before the canary stops it.
   jarvis-tools refuses unsigned calls, so no security-tool data is reachable in that window.
 - Specialists share Hermes's Anthropic key.
+- Hermes sends one jarvis-tools call at a time, so several specialists in one turn share the 660 s turn deadline.
+  The EDR specialist may run 600 s on its own; SOUL.md tells Jarvis to send quick specialists before slow ones.
 - Only skeleton adapters ship: every security-tool lookup answers `not_implemented` until you implement and register
   your own adapters.
 - The brand protection specialist judges pages from `web_fetch` (no JavaScript, no login walls).

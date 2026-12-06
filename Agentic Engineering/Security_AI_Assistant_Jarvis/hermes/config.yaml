@@ -53,6 +53,13 @@ context_file_max_chars: 60000
 
 sessions: { auto_prune: true, retention_days: 30 }
 
+# Hermes treats any tool whose own timeout is above the parallel batch deadline (default 420 s) as a sequential
+# barrier, so jarvis_tools' timeout made every specialist call wait for the one before. Matching it keeps the same
+# 660 s bound per call. It is also the default deadline for a call that runs alone.
+timeouts:
+  tools:
+    concurrent_batch: 660
+
 display:
   busy_input_mode: queue       # default "interrupt" merges turns, which empties the actor
   platforms:
@@ -97,13 +104,18 @@ mcp_servers:
   jarvis_tools:
     url: http://jarvis-tools:8080/mcp
     headers: { Authorization: "Bearer ${JARVIS_TOOLS_TOKEN}" }
-    timeout: 540           # a specialist investigation can take minutes; jarvis-tools stops itself at 480 s
+    timeout: 660           # a specialist run stops itself at 480 s (EDR: 600 s), well inside this
     connect_timeout: 30
+    # Lets Hermes run several jarvis-tools calls from one turn at once (each specialist runs in its own jarvis-tools
+    # worker thread). Also needs timeouts.tools.concurrent_batch >= timeout, above.
+    supports_parallel_tool_calls: true
     tools:
       include: [ask_edr_specialist, ask_idp_specialist, ask_suite_specialist, ask_email_security_specialist,
-                ask_brand_protection_specialist, ask_insider_risk_specialist, ask_web_research,
+                ask_brand_protection_specialist, ask_insider_risk_specialist, ask_cloud_security_specialist,
+                ask_source_code_specialist, ask_app_review_specialist, ask_web_research,
                 search_tickets, get_ticket_details, search_wiki, get_wiki_page_details,
-                enterprise_search, enterprise_chat, enterprise_read_document]
+                enterprise_search, enterprise_chat, enterprise_read_document,
+                page_security_oncall]
       resources: false
       prompts: false
     sampling: { enabled: false }

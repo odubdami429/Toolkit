@@ -479,3 +479,52 @@ def test_auto_id_pattern_skips_segment_words():
     rx = c.make_auto_id_pattern("https://console.edr.example.test")
     post = "see https://console.edr.example.test/incidents/threats/2614239137407374345/overview"
     assert [m.group(1) for m in rx.finditer(post)] == ["2614239137407374345"]
+
+
+# --- the app review specialist's inventory read (APP_TOOLS) ----------------------------------------------------------
+
+def test_app_tools_are_separate_from_the_edr_specialists():
+    assert [t["name"] for t in contract.APP_TOOLS] == ["edr_app_hosts"] == [t["name"] for t in ex.APP_TOOLS]
+    assert contract.APP_TOOL_NAMES == {"edr_app_hosts"} and not contract.APP_TOOL_NAMES & contract.TOOL_NAMES
+    assert contract.tool("edr_app_hosts") is contract.APP_TOOLS[0]
+    s = contract.APP_TOOLS[0]["input_schema"]
+    assert set(s["properties"]) == {"app_name", "publisher", "limit"} and s["required"] == ["app_name", "publisher"]
+    blob = json.dumps(contract.APP_TOOLS).lower()
+    assert not [x for x in BANNED if re.search(r"\b" + re.escape(x) + r"\b", blob)]
+
+
+@pytest.mark.parametrize("raw,name", [
+    ("Example Recorder.app", "Example Recorder.app"), ("  `Example Recorder.app`  ", "Example Recorder.app"),
+    ("<http://Recorder.app|Recorder.app>", "Recorder.app"), ("<https://Recorder.app>", "Recorder.app"),
+    ("*\"Recorder\"*", "Recorder"), (["Recorder.app"], "Recorder.app"),
+])
+def test_app_hosts_names_are_unwrapped(raw, name):
+    r = run("edr_app_hosts", {"app_name": raw, "publisher": "Example Software Ltd"})
+    assert r["status"] == "not_implemented"
+    assert r["validated"] == {"app_name": name, "publisher": "Example Software Ltd",
+                              "limit": contract.DEFAULT_APP_HOSTS}
+
+
+@pytest.mark.parametrize("args", [
+    {}, {"app_name": "Recorder.app"}, {"publisher": "Example"}, {"app_name": "", "publisher": "Example"},
+    {"app_name": ["A.app", "B.app"], "publisher": "Example"}, {"app_name": "A\x00.app", "publisher": "Example"},
+    {"app_name": "x" * (contract.MAX_APP_FIELD + 1), "publisher": "Example"},
+    {"app_name": "Recorder.app", "publisher": "Example", "limit": "lots"},
+])
+def test_app_hosts_validation(args):
+    assert run("edr_app_hosts", args)["status"] == "invalid_input"
+
+
+def test_app_hosts_limit_and_unconfigured():
+    r = run("edr_app_hosts", {"app_name": "R.app", "publisher": "P", "limit": 10**6})
+    assert r["validated"]["limit"] == contract.MAX_APP_HOSTS
+    assert run("edr_app_hosts", {"app_name": "R.app", "publisher": "P", "limit": 0})["validated"]["limit"] == 1
+    r = ex.run_tool(None, "edr_app_hosts", {"app_name": "R.app", "publisher": "P"})
+    assert r["status"] == "error" and "not configured" in r["message"]
+
+
+def test_query_contract_documents_partial_results_and_the_run_budget():
+    desc = next(t for t in ex.TOOLS if t["name"] == "edr_query")["description"]
+    assert "limit_reached" in desc and "never report something as absent" in desc
+    assert "run_budget" in contract.__doc__ and "limit_reached" in contract.__doc__
+    assert contract.QUERY_RESERVE_S + contract.QUERY_MIN_BUDGET_S < contract.QUERY_MAX_BUDGET_S

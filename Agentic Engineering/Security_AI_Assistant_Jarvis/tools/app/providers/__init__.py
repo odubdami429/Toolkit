@@ -63,6 +63,9 @@ DOMAINS: dict[str, Domain] = {d.key: d for d in (
     Domain("insider_risk", "INSIDER_RISK", "Insider risk", "irm_", {"example": ("providers.insider_risk.example", "providers.insider_risk.example_write")}),
     Domain("ticketing", "TICKETING", "Ticketing and wiki", "", {"example": ("providers.ticketing.example", None)}),
     Domain("enterprise_search", "ENTERPRISE_SEARCH", "Enterprise search", "enterprise_", {"example": ("providers.enterprise_search.example", None)}),
+    Domain("cloud_security", "CLOUD_SECURITY", "Cloud security", "cloud_", {"example": ("providers.cloud_security.example", None)}),
+    Domain("source_code", "SOURCE_CODE", "Source code", "code_", {"example": ("providers.source_code.example", None)}),
+    Domain("paging", "PAGING", "On-call paging", "page_", {"example": ("providers.paging.example", None)}),
 )}
 
 

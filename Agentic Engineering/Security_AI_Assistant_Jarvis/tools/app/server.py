@@ -37,7 +37,8 @@ import org
 import providers
 import web_tools
 from providers.insider_risk import ai_entitlement
-from specialist import Specialist, run_specialist
+from providers.paging import contract as paging_contract
+from specialist import MAX_WALL_CLOCK_S, Specialist, run_specialist
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
 # httpx logs every request URL at INFO, query values (emails, hashes) included, duplicating our own request lines.
@@ -46,7 +47,11 @@ log = logging.getLogger("jarvis_tools")
 
 TOOLS_TOKEN = os.environ["JARVIS_TOOLS_TOKEN"]
 HMAC_KEY = os.environ["JARVIS_GUARD_HMAC_KEY"].encode()
-MAX_SKEW_S = 300
+# How old a jarvis_auth may be when it arrives. Hermes's MCP client sends one call per server at a time (its per-server
+# lock is held for the whole call), so a call signed at dispatch can wait behind another for most of the 660 s turn
+# deadline (hermes/config.yaml timeouts.tools.concurrent_batch). 720 s covers that; replay is still refused by call ID
+# (_seen_calls).
+MAX_SKEW_S = 720
 HERE = Path(__file__).resolve().parent
 
 _seen_calls: dict[str, float] = {}
@@ -94,15 +99,20 @@ def verify_auth(tool: str, auth: dict | None) -> tuple[str, str | None]:
 # its client (tenant + credential) both exist.
 
 WEB = "web_research"
+APP_REVIEW = "app_review"  # a specialist without its own domain: the EDR's application inventory plus internal context
 TICKETING = "ticketing"
 ENTERPRISE_SEARCH = "enterprise_search"
-SPECIALIST_DOMAINS = ("edr", "idp", "productivity_suite", "email_security", "brand_protection", "insider_risk")
+CLOUD_SECURITY = "cloud_security"
+SOURCE_CODE = "source_code"
+PAGING = "paging"
+SPECIALIST_DOMAINS = ("edr", "idp", "productivity_suite", "email_security", "brand_protection", "insider_risk",
+                      CLOUD_SECURITY, SOURCE_CODE)
 
 ADAPTERS: dict[str, providers.Adapter | None] = {k: providers.load(k) for k in providers.DOMAINS}
 
 
 def _title(domain: str) -> str:
-    return "Web research" if domain == WEB else providers.DOMAINS[domain].title
+    return {WEB: "Web research", APP_REVIEW: "App review"}.get(domain) or providers.DOMAINS[domain].title
 
 
 def _new_client(domain: str) -> Any:
@@ -131,6 +141,8 @@ CLIENTS: dict[str, Any] = {k: _new_client(k) for k in providers.DOMAINS}
 
 
 def _available(domain: str) -> bool:
+    if domain == APP_REVIEW:
+        return _available("edr")
     return domain == WEB or (ADAPTERS.get(domain) is not None and CLIENTS.get(domain) is not None)
 
 
@@ -204,6 +216,10 @@ def _specialist_read(domain: str, name: str, args: dict, *, act_as: str = "", re
         return ai_entitlement.run_tool(idp.read if idp is not None else None, CLIENTS.get("idp"), name, args)
     if domain == WEB:
         return {"status": "error", "error": f"unknown tool {name}"}
+    if domain == APP_REVIEW:  # its reads are the EDR's (app inventory, device lookup, telemetry query)
+        if name not in APP_REVIEW_EDR_TOOL_NAMES:
+            return {"status": "error", "error": f"unknown tool {name}"}
+        return _domain_read("edr", name, args)
     return _domain_read(domain, name, args, act_as=act_as, requester=requester)
 
 
@@ -403,6 +419,54 @@ def _auto_runner(domain: str, base_run: Callable[[str, dict], dict], actor: str,
 NO_ENTERPRISE_SEARCH_NOTE = ("Enterprise search is not available on this request (it acts as the requester, and there "
                              "is no person to act as): run the no-enterprise-search internal-context check.")
 
+# Enterprise search on alert-bot requests. A request the alert bot started has no person to act as, so a specialist
+# with enterprise search tools can search as a dedicated service account (ENTERPRISE_SEARCH_BOT_ACT_AS in org.env), whose
+# visibility the owner has reviewed. The identity is fixed here from configuration, never taken from the request; it
+# must be an org email like any requester. Each tool is capped per request and every call writes an
+# enterprise_search_bot_call audit line. Jarvis's own enterprise search tools stay off on those turns (the guard has no
+# email to sign). Off switch: secret key jarvis_enterprise_search_bot_enabled=false (the specialists then run their
+# no-enterprise-search checks); unset ENTERPRISE_SEARCH_BOT_ACT_AS = off.
+ENTERPRISE_SEARCH_BOT_ACT_AS = os.environ.get("ENTERPRISE_SEARCH_BOT_ACT_AS", "").strip()
+ENTERPRISE_SEARCH_BOT_ENABLED = (os.environ.get("JARVIS_ENTERPRISE_SEARCH_BOT_ENABLED", "").strip().lower() == "true"
+                                 and may_act_as(ENTERPRISE_SEARCH_BOT_ACT_AS))
+ENTERPRISE_SEARCH_BOT_CAPS = {"enterprise_search": 16, "enterprise_chat": 3, "enterprise_read_document": 6}
+ENTERPRISE_SEARCH_BOT_NOTE = (
+    f"Enterprise search is available on this request as the {org.ORG_SECURITY_TEAM} service account "
+    f"({ENTERPRISE_SEARCH_BOT_ACT_AS}), not as a person: results are what that account can see. Caps for this request: "
+    + ", ".join(f"{k} {v}" for k, v in ENTERPRISE_SEARCH_BOT_CAPS.items()) + ". Run your normal enterprise search steps.")
+
+
+def _search_bot_ok(actor: str, act_as: str, tools: list[dict]) -> bool:
+    """Whether this request searches as the service account: an alert-bot request (no requester email) to a specialist
+    that has enterprise search tools, with the switch on and enterprise search configured."""
+    return (not act_as and actor in AUTO_ACTORS and ENTERPRISE_SEARCH_BOT_ENABLED and _available(ENTERPRISE_SEARCH)
+            and any(t["name"] in ENTERPRISE_SEARCH_TOOL_NAMES for t in tools))
+
+
+def _search_bot_run(base_run: Callable[[str, dict], dict], actor: str, request_id: str,
+                    specialist: str) -> Callable[[str, dict], dict]:
+    """run_tool for a service-account request: enterprise search calls capped per tool and audited; the rest as is."""
+    used: dict[str, int] = {}
+
+    def run(name: str, args: dict) -> dict:
+        if name not in ENTERPRISE_SEARCH_TOOL_NAMES:
+            return base_run(name, args)
+        cap = ENTERPRISE_SEARCH_BOT_CAPS.get(name, 0)
+        if used.get(name, 0) >= cap:
+            result = {"status": "budget_exceeded", "message": f"{name} cap reached ({cap} per request).",
+                      "next_step": "Finish with what you have and the other sources; say what enterprise search "
+                                   "didn't cover."}
+        else:
+            used[name] = used.get(name, 0) + 1
+            result = base_run(name, args)
+        a = args if isinstance(args, dict) else {}
+        _audit("enterprise_search_bot_call", request_id=request_id, actor=actor, act_as=ENTERPRISE_SEARCH_BOT_ACT_AS,
+               specialist=specialist, tool=name, status=result.get("status"),
+               query=str(a.get("query") or a.get("message") or a.get("url") or a.get("id") or "")[:300])
+        return result
+
+    return run
+
 
 def _alert_bot_note(actor: str, eligible: list[str], domain: str) -> str:
     """Extra brief line for alert-bot requests (none for people)."""
@@ -418,9 +482,24 @@ def _alert_bot_note(actor: str, eligible: list[str], domain: str) -> str:
 # --- Specialists ----------------------------------------------------------------------------------------------------
 
 MAX_ITERATIONS = {"edr": 50, "idp": 30, "productivity_suite": 30, "email_security": 30, "brand_protection": 40,
-                  "insider_risk": 40, WEB: 10}
+                  "insider_risk": 40, CLOUD_SECURITY: 30, SOURCE_CODE: 40, APP_REVIEW: 40, WEB: 10}
 # Specialists that also get the internal-context tools (ticketing, enterprise search as the requester) and web tools.
-WITH_INTERNAL_CONTEXT = ("edr", "brand_protection", "insider_risk")
+WITH_INTERNAL_CONTEXT = ("edr", "brand_protection", "insider_risk", APP_REVIEW)
+# How long a run may take (default specialist.WALL_CLOCK_S): the EDR's 14-day fleet hunts can each need minutes when
+# the telemetry back end is slow, and edr_query sizes its waits from what's left (run_budget).
+WALL_CLOCK = {"edr": MAX_WALL_CLOCK_S}
+# A specialist whose prompt takes another domain's provider addendum (app review runs the EDR's query language).
+PROMPT_ADDENDUM_DOMAIN = {APP_REVIEW: "edr"}
+# The app review specialist's EDR reads: the application inventory, one device lookup and the telemetry query.
+APP_REVIEW_EDR_TOOL_NAMES = frozenset({"edr_app_hosts", "edr_lookup_device", "edr_query"})
+
+
+def _app_review_edr_tools() -> list[dict]:
+    ad = ADAPTERS.get("edr")
+    if ad is None:
+        return []
+    tools = list(getattr(ad.read, "APP_TOOLS", [])) + list(ad.read.TOOLS)
+    return [t for t in tools if t["name"] in APP_REVIEW_EDR_TOOL_NAMES]
 
 
 def _prompt(domain: str) -> str:
@@ -428,7 +507,8 @@ def _prompt(domain: str) -> str:
     (an unknown placeholder fails at startup)."""
     base = HERE / "specialists" / domain
     text = org.render((base / "prompt.md").read_text(encoding="utf-8"))
-    ad = ADAPTERS.get(domain) if domain in providers.DOMAINS else None
+    addendum_domain = PROMPT_ADDENDUM_DOMAIN.get(domain, domain)
+    ad = ADAPTERS.get(addendum_domain) if addendum_domain in providers.DOMAINS else None
     addendum = base / "providers" / f"{ad.provider}.md" if ad is not None else None
     if addendum is not None and addendum.is_file():
         text += "\n\n" + org.render(addendum.read_text(encoding="utf-8"))
@@ -436,15 +516,26 @@ def _prompt(domain: str) -> str:
 
 
 def _specialist(domain: str) -> Specialist:
+    internal_tools: frozenset[str] = INTERNAL_TOOL_NAMES if domain in WITH_INTERNAL_CONTEXT else frozenset()
     if domain == WEB:
         tools: list[dict] = list(web_tools.WEB_TOOLS)
+    elif domain == APP_REVIEW:
+        tools = _app_review_edr_tools()
+        # Host and user names from the inventory count as internal for the web-query screen; telemetry results are
+        # mostly the public domains an app contacted, so they don't.
+        internal_tools |= {"edr_app_hosts", "edr_lookup_device"}
     else:
         tools = _tools(domain)
         if domain == "insider_risk":
             tools += ai_entitlement.TOOLS
-        if domain in WITH_INTERNAL_CONTEXT:
-            tools += TICKETING_TOOLS + ENTERPRISE_SEARCH_TOOLS + web_tools.WEB_TOOLS
-    internal = domain in WITH_INTERNAL_CONTEXT
+        if domain == CLOUD_SECURITY:
+            # Every result names internal resources, accounts and people, so all of them feed the web-query screen.
+            internal_tools = _names(tools)
+            tools += web_tools.WEB_TOOLS
+        # Source code gets no web or internal-context tools: code is internal, and public context for a dependency
+        # goes through the web research specialist.
+    if domain in WITH_INTERNAL_CONTEXT:
+        tools += TICKETING_TOOLS + ENTERPRISE_SEARCH_TOOLS + web_tools.WEB_TOOLS
     return Specialist(
         key=domain,
         title=_title(domain),
@@ -452,27 +543,39 @@ def _specialist(domain: str) -> Specialist:
         tools=tools,
         run_tool=functools.partial(_specialist_read, domain),
         max_iterations=MAX_ITERATIONS[domain],
-        acts_as_requester=internal,
-        internal_tools=INTERNAL_TOOL_NAMES if internal else frozenset(),
+        acts_as_requester=domain in WITH_INTERNAL_CONTEXT,
+        internal_tools=internal_tools,
+        **({"wall_clock_s": WALL_CLOCK[domain]} if domain in WALL_CLOCK else {}),
     )
 
 
-SPECIALISTS: dict[str, Specialist] = {d: _specialist(d) for d in SPECIALIST_DOMAINS + (WEB,)}
+SPECIALISTS: dict[str, Specialist] = {d: _specialist(d) for d in SPECIALIST_DOMAINS + (APP_REVIEW, WEB)}
+
+# The source code specialist reads every repository of the organisation, so only the security engineers (the same
+# people as the writers) may use it, plus the alert pipeline's trigger bots, whose threat-intel posts start exposure
+# hunts (reads only; the hunt reply goes to the security channel). Decided here from the signed requester; everyone else
+# is refused before the specialist runs.
+SOURCE_CODE_AUTHORIZED = WRITE_AUTHORIZED | AUTO_ACTORS
 
 
 def _prepare(spec: Specialist, actor: str, auth: dict, request_id: str) -> tuple[Specialist, str]:
     """The specialist as offered to this requester (tools and run_tool), and the server-written brief note."""
     domain = spec.key
     act_as = str(auth.get("actor_email", ""))
-    requester = _requester(actor, act_as)
+    requester = _requester(actor, act_as)  # stays the signed requester (the bot on alert-bot requests) for writes
     eligible = _auto_ids(domain, actor, str(auth.get("alert_post", "")))
     tools = list(spec.tools)
-    # Enterprise search acts as the requester, so with no requester email (the alert bot) it can only refuse. Leave
-    # it out and say so in the brief; the prompts swap in the domain's own alert history on these requests.
-    no_search = not act_as and any(t["name"] in ENTERPRISE_SEARCH_TOOL_NAMES for t in tools)
+    # Who enterprise search acts as: the requester, or on an alert-bot request the configured service account.
+    search_bot = _search_bot_ok(actor, act_as, tools)
+    search_as = ENTERPRISE_SEARCH_BOT_ACT_AS if search_bot else act_as
+    # With nobody to act as (a person with no Slack email, or the alert bot with the service account off) enterprise
+    # search can only refuse. Leave it out and say so in the brief; the prompts swap in the domain's own alert history.
+    no_search = not search_as and any(t["name"] in ENTERPRISE_SEARCH_TOOL_NAMES for t in tools)
     if no_search:
         tools = [t for t in tools if t["name"] not in ENTERPRISE_SEARCH_TOOL_NAMES]
-    run: Callable[[str, dict], dict] = functools.partial(spec.run_tool, act_as=act_as, requester=requester)
+    run: Callable[[str, dict], dict] = functools.partial(spec.run_tool, act_as=search_as, requester=requester)
+    if search_bot:
+        run = _search_bot_run(run, actor, request_id, domain)
     dw = DOMAIN_WRITES.get(domain)
     if dw is not None and dw.writer is not None:
         if eligible:
@@ -484,6 +587,8 @@ def _prepare(spec: Specialist, actor: str, auth: dict, request_id: str) -> tuple
     note = _alert_bot_note(actor, eligible, domain)
     if no_search:
         note = (note + " " if note else "") + NO_ENTERPRISE_SEARCH_NOTE
+    elif search_bot:
+        note = (note + " " if note else "") + ENTERPRISE_SEARCH_BOT_NOTE
     return dataclasses.replace(spec, tools=tools, run_tool=run), note
 
 
@@ -494,6 +599,11 @@ async def _run_specialist(tool: str, spec: Specialist, question: str, context: s
         _audit("refused", tool=tool, request_id=request_id, reason=reason)
         return json.dumps({"status": "refused", "reason": reason,
                            "next_step": f"Tell the analyst the {spec.title} specialist is unavailable right now."})
+    if spec.key == SOURCE_CODE and actor not in SOURCE_CODE_AUTHORIZED:
+        _audit("refused", tool=tool, request_id=request_id, actor=actor, reason="source_code_not_authorized")
+        return json.dumps({"status": "refused", "reason": "Source code access is limited to the security engineers",
+                           "next_step": "Tell the requester only the security engineers (Jarvis's authorized "
+                                        "writers) can ask Jarvis about source code. Don't answer from memory."})
     if not _available(spec.key):
         _audit("not_configured", tool=tool, request_id=request_id, actor=actor, domain=spec.key)
         return json.dumps(_not_configured(spec.key))
@@ -507,7 +617,8 @@ async def _run_specialist(tool: str, spec: Specialist, question: str, context: s
 mcp = MCPServer(
     name="jarvis-tools",
     instructions=("Specialist agents for Jarvis, one per security domain (each ask_* tool runs a specialist and "
-                  "returns its final answer), plus read-only ticket, wiki and enterprise search lookups."),
+                  "returns its final answer), read-only ticket, wiki and enterprise search lookups, and paging the "
+                  "security on-call."),
 )
 
 _ACT_NOTE = "put the analyst's instruction in `question` verbatim."
@@ -562,6 +673,31 @@ SPECIALIST_TOOLS: dict[str, tuple[str, str]] = {
         "(console link or session ID, the person's email, file name or hash, destination, time window, pasted "
         "alert) in `context`. " + _RELAY + " For authorized writers it can also close an alert with a note: "
         + _ACT_NOTE)),
+    "ask_cloud_security_specialist": (CLOUD_SECURITY, (
+        "Cloud security specialist: what a cloud resource is (by IP, instance id, ARN, hostname, bucket or name) with "
+        "its cloud account, exposure and open issues; whether we're exposed to a CVE and on which cloud assets; an "
+        "asset's vulnerabilities; triage of a cloud security issue (risk path, threat detection, misconfiguration) "
+        "with a verdict; runtime and cloud-log detections; and the cloud audit trail (what a person, role, access key "
+        "or IP did in a cloud account, who touched a resource). Read-only: it recommends resolving or rejecting an "
+        "issue but can't change the platform. Give it the analyst's question plus every identifier you have (console "
+        "link or issue id, CVE, IP, instance id, ARN, account id, email, time window) in `context`. " + _RELAY)),
+    "ask_source_code_specialist": (SOURCE_CODE, (
+        "Source code specialist (the organisation's repositories; security engineers only): security code review of "
+        "a pull request, commit, branch or release range, or a file or module (verdict, findings with file:line "
+        "links, abuse case and fix), and questions about our code: where something is handled, which repositories "
+        "use a library and at what version, whether a scanner finding is really in the code, who changed a file and "
+        "when. Read-only: it recommends requesting changes but can't comment on, approve or merge anything. Give it "
+        "the analyst's question plus the pull request, commit or file link (or repository and number) and anything "
+        "to focus on in `context`. Large reviews take minutes. " + _RELAY)),
+    "ask_app_review_specialist": (APP_REVIEW, (
+        "App review specialist: reviews applications installed on managed endpoints (an installed-apps report, or "
+        "any app an analyst names) and recommends block or keep, using six risk types (non-corporate communication "
+        "or meeting capture, remote access, VPN, unapproved browser, data exfiltration or screen/audio capture, "
+        "games) and documented approvals in tickets, the wiki and enterprise search. For apps it would block it "
+        "lists the hosts and last users from the EDR's application inventory and whether the app ran recently. Also "
+        "answers who has an app installed. Read-only: blocking is done in the device management tool by a person. "
+        "Give it the analyst's question plus the app names and publishers exactly as shown, or the whole report "
+        "post, in `context`. " + _RELAY)),
     "ask_web_research": (WEB, (
         "Web research specialist: public threat intel on a hash, domain, IP or file; CVEs and vendor security "
         "advisories; what a product, app or browser extension is and who makes it; vendor docs. Read-only. Put "
@@ -696,6 +832,92 @@ async def enterprise_read_document(url: str = "", id: str = "", jarvis_auth: dic
     return await _run_direct("enterprise_read_document", {"url": url, "id": id}, jarvis_auth)
 
 
+# On-call paging (page_security_oncall): opens one alert on the dedicated Jarvis service in the on-call platform, whose
+# escalation policy notifies the security on-call. Only the authorized writers (WRITE_AUTHORIZED) can ask, never a
+# trigger bot, decided here from the signed requester. One page per Slack thread per window (the dedup key would only
+# update the same alert anyway) and MAX_PAGES_PER_HOUR across all threads. JARVIS_PAGING_ENABLED is the off switch
+# (secret key jarvis_paging_enabled=false, then restart jarvis-tools). The requester, the thread link and the dedup key
+# come from the signed jarvis_auth, never from the model.
+PAGING_ENABLED = os.environ.get("JARVIS_PAGING_ENABLED", "").strip().lower() == "true"
+SLACK_WORKSPACE_URL = os.environ.get("JARVIS_SLACK_WORKSPACE_URL", "").strip()
+PAGE_THREAD_WINDOW_S = paging_contract.PAGE_THREAD_WINDOW_S
+MAX_PAGES_PER_HOUR = paging_contract.MAX_PAGES_PER_HOUR
+_pages: dict[str, tuple[float, str]] = {}  # session key -> (when, dedup key) of its last accepted page
+_pages_lock = threading.Lock()
+_PAGE_ELSEWHERE = "Tell the analyst to page the on-call from the on-call platform's app. Nothing was paged."
+
+
+def _page_refusal(actor: str, session_key: str) -> dict | None:
+    """Why this requester can't page now, or None. Reserves the thread's slot when allowed."""
+    if not _available(PAGING):
+        return {"status": "unavailable", "message": "On-call paging isn't configured on Jarvis.",
+                "next_step": _PAGE_ELSEWHERE}
+    if not PAGING_ENABLED:
+        return {"status": "disabled", "message": "Jarvis's on-call paging is switched off right now.",
+                "next_step": _PAGE_ELSEWHERE}
+    if actor not in WRITE_AUTHORIZED or actor in AUTO_ACTORS:
+        return {"status": "refused", "message": "Only Jarvis's authorized writers can ask it to page the on-call.",
+                "next_step": "Relay this. Nothing was paged. Anyone can page from the on-call platform's app."}
+    now = time.time()
+    with _pages_lock:
+        for k in [k for k, (t, _) in _pages.items() if now - t > PAGE_THREAD_WINDOW_S]:
+            del _pages[k]
+        if session_key in _pages:
+            when, key = _pages[session_key]
+            return {"status": "already_paged", "dedup_key": key,
+                    "paged_at": time.strftime("%H:%M UTC", time.gmtime(when)),
+                    "message": "The on-call was already paged from this thread in the last hour.",
+                    "next_step": "Tell the analyst it's already paged; the on-call platform escalates on its own if "
+                                 "nobody acknowledges. Don't call again."}
+        if len(_pages) >= MAX_PAGES_PER_HOUR:
+            return {"status": "rate_limited",
+                    "message": f"Jarvis has paged {len(_pages)} times in the last hour, the most allowed.",
+                    "next_step": _PAGE_ELSEWHERE}
+        _pages[session_key] = (now, paging_contract.dedup_key(session_key))
+    return None
+
+
+def _send_page(args: dict, requester: str, session_key: str) -> dict:
+    """The paging adapter's run_tool, held to its interface: a dict with "status", never an exception."""
+    ad, client = ADAPTERS.get(PAGING), CLIENTS.get(PAGING)
+    try:
+        result = ad.read.run_tool(client, "page_security_oncall", args, requester=requester, session_key=session_key,
+                                  thread_link=paging_contract.thread_link(session_key, SLACK_WORKSPACE_URL))
+    except Exception as e:  # noqa: BLE001 - the interface says never raises
+        log.warning("paging adapter raised %s", type(e).__name__)
+        result = None
+    if not isinstance(result, dict) or "status" not in result:
+        return {"status": "error", "outcome_unknown": True,
+                "message": "The paging adapter returned no usable result; the page may or may not have gone out.",
+                "next_step": "Tell the analyst to check the on-call platform and page from its app if needed."}
+    return result
+
+
+@mcp.tool(name="page_security_oncall", description=paging_contract.TOOLS[0]["description"])
+async def page_security_oncall(summary: str, reason: str, severity: str = "critical", details: str = "",
+                               jarvis_auth: dict | None = None) -> str:
+    """summary: one-line page text. reason: why now. severity: critical|error|warning|info. details: optional."""
+    tool, request_id = "page_security_oncall", uuid.uuid4().hex[:12]
+    actor, bad = verify_auth(tool, jarvis_auth)
+    if bad:
+        _audit("refused", tool=tool, request_id=request_id, reason=bad)
+        return json.dumps({"status": "refused", "reason": bad, "next_step": _PAGE_ELSEWHERE})
+    session_key = str(jarvis_auth.get("session_key", ""))
+    result = _page_refusal(actor, session_key)
+    started = time.monotonic()
+    if result is None:
+        requester = _requester(actor, str(jarvis_auth.get("actor_email", "")))
+        args = {"summary": summary, "reason": reason, "severity": severity, "details": details}
+        result = await anyio.to_thread.run_sync(functools.partial(_send_page, args, requester, session_key))
+        if result.get("status") != "ok":
+            with _pages_lock:  # nothing was accepted: free the thread's slot so the analyst can try again
+                _pages.pop(session_key, None)
+    _audit("page_call", request_id=request_id, actor=actor, session_key=session_key, status=result.get("status"),
+           http_status=result.get("http_status"), dedup_key=result.get("dedup_key"), severity=str(severity)[:20],
+           summary=str(summary)[:200], reason=str(reason)[:300], duration_ms=int((time.monotonic() - started) * 1000))
+    return json.dumps(result)
+
+
 class BearerAuth:
     """Pure ASGI middleware: every HTTP request needs `Authorization: Bearer <JARVIS_TOOLS_TOKEN>`."""
 
@@ -715,7 +937,7 @@ class BearerAuth:
 
 
 def main() -> None:
-    # SSE responses, not JSON: Hermes's HTTP client has a fixed 300 s read timeout (separate from the 540 s tool
+    # SSE responses, not JSON: Hermes's HTTP client has a fixed 300 s read timeout (separate from the 660 s tool
     # timeout), and a JSON response sends nothing until the specialist finishes. SSE pings every 15 s.
     app = mcp.streamable_http_app(
         stateless_http=True,
@@ -733,7 +955,9 @@ def main() -> None:
            writes_enabled=WRITES_ENABLED, write_authorized=len(WRITE_AUTHORIZED),
            auto_enabled=AUTO_ENABLED, auto_actors=len(AUTO_ACTORS),
            auto_domains=sorted(k for k, v in DOMAIN_WRITES.items() if v.can_auto_act and v.writer is not None),
-           specialists=sorted(SPECIALIST_TOOLS), direct_tools=sorted(DIRECT_CAPS))
+           enterprise_search_bot=ENTERPRISE_SEARCH_BOT_ENABLED and _available(ENTERPRISE_SEARCH),
+           paging=_available(PAGING) and PAGING_ENABLED, source_code_authorized=len(SOURCE_CODE_AUTHORIZED),
+           specialists=sorted(SPECIALIST_TOOLS), direct_tools=sorted(DIRECT_CAPS) + ["page_security_oncall"])
     uvicorn.run(BearerAuth(app), host="0.0.0.0", port=8080, log_level="warning", access_log=False)
 
 

@@ -111,3 +111,55 @@ def test_loop_flags_internal_token_in_web_query(monkeypatch, caplog):
     assert calls == [("search_tickets", "ok"), ("brand_get_alert", "ok")]
     assert not [line for line in lines if line["jarvis_tools"] not in (
         "tool_call", "web_call", "specialist_turn", "specialist_done")]
+
+
+# --- run budget and counters --------------------------------------------------------------------------------------
+
+def test_tools_see_the_runs_deadline(monkeypatch):
+    import run_budget
+    assert run_budget.seconds_left() is None  # outside a run
+    seen = []
+    monkeypatch.setattr(sp, "_client", FakeClient([
+        _resp([NS(type="tool_use", id="t1", name="edr_query", input={"query": "x"})], "tool_use"),
+        _resp([NS(type="text", text="Done.")], "end_turn")]))
+
+    def run_tool(name, args):
+        seen.append(run_budget.seconds_left())
+        return {"status": "ok"}
+
+    spec = sp.Specialist(key="edr", title="EDR", prompt="p", tools=[], run_tool=run_tool, wall_clock_s=600)
+    assert sp.run_specialist(spec, "q", "", "U00000000A1", "req") == "Done."
+    assert len(seen) == 1 and 590 < seen[0] <= 600
+    assert run_budget.seconds_left() is None  # reset after the run
+
+
+def test_wall_clock_comes_from_the_specialist(monkeypatch, caplog):
+    now = [1000.0]
+    monkeypatch.setattr(sp.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(sp, "_client", FakeClient([
+        _resp([NS(type="tool_use", id="t1", name="x", input={})], "tool_use")] * 3))
+
+    def slow_tool(name, args):
+        now[0] += 31  # the first tool call takes longer than this specialist's 30 s wall clock
+        return {"status": "ok"}
+
+    spec = sp.Specialist(key="k", title="Test", prompt="p", tools=[], run_tool=slow_tool, wall_clock_s=30)
+    with caplog.at_level(logging.INFO, logger="jarvis_tools"):
+        out = sp.run_specialist(spec, "q", "", "U00000000A1", "req")
+    assert out.startswith("The Test specialist ran out of time after 1 tool calls.")
+    assert any('"specialist_timeout"' in r.getMessage() for r in caplog.records)
+    assert sp.MAX_WALL_CLOCK_S == 600 and sp.WALL_CLOCK_S == 480
+
+
+def test_done_line_counts_web_calls_and_code_runs(monkeypatch, caplog):
+    monkeypatch.setattr(sp, "_client", FakeClient([_resp([
+        NS(type="server_tool_use", id="c1", name="code_execution", input={"code": "..."}),
+        NS(type="server_tool_use", id="w1", name="web_search", input={"query": "CVE-2026-1234"}),
+        NS(type="server_tool_use", id="w2", name="web_fetch", input={"url": "https://news.example/x"}),
+        NS(type="text", text="Done.")], "end_turn")]))
+    spec = sp.Specialist(key="web_research", title="Web research", prompt="p", tools=[],
+                         run_tool=lambda n, a: {"status": "ok"})
+    with caplog.at_level(logging.INFO, logger="jarvis_tools"):
+        sp.run_specialist(spec, "q", "", "U00000000A1", "req")
+    done = next(json.loads(r.getMessage()) for r in caplog.records if '"specialist_done"' in r.getMessage())
+    assert (done["tool_calls"], done["web_calls"], done["code_runs"]) == (0, 2, 1)

@@ -19,12 +19,16 @@ import anthropic
 
 import org
 import providers
+import run_budget
 
 MODEL = "claude-opus-5-5"
 EFFORT = "high"          # Opus 5.5 defaults to medium; triage is intelligence-sensitive
 MAX_TOKENS = 16000       # non-streaming request; keeps each call under the SDK's HTTP timeout
 MAX_RESULT_CHARS = 40000  # Hermes spills larger tool results to disk, where the model can't read them
-WALL_CLOCK_S = 480        # stay inside the Hermes MCP tool timeout (540 s)
+WALL_CLOCK_S = 480        # default per specialist run; every Specialist.wall_clock_s must stay inside the Hermes MCP
+                          # tool timeout (hermes/config.yaml mcp_servers.jarvis_tools.timeout, 660 s) with room to spare
+MAX_WALL_CLOCK_S = 600    # the longest any specialist may run (EDR: fleet-wide telemetry hunts); tests pin the Hermes
+                          # timeouts and the jarvis_auth skew window to it
 
 log = logging.getLogger("jarvis_tools")
 _client = anthropic.Anthropic(max_retries=3, timeout=300.0)
@@ -42,6 +46,9 @@ class Specialist:
     acts_as_requester: bool = False
     # Tools that return internal content (enterprise search, tickets, wiki). Their results feed the web-query screen.
     internal_tools: frozenset[str] = frozenset()
+    # How long one run may take. The EDR specialist gets MAX_WALL_CLOCK_S: a 14-day fleet hunt can need minutes when
+    # the telemetry back end is slow, and edr_query sizes its waits from what's left of this (run_budget).
+    wall_clock_s: float = WALL_CLOCK_S
 
 
 # Web-query screen. web_search and web_fetch run on Anthropic's side, so jarvis-tools can't stop a query; it can only
@@ -116,6 +123,13 @@ def run_specialist(spec: Specialist, question: str, context: str, actor: str, re
                    note: str = "") -> str:
     """Run the specialist to completion and return its final reply for Jarvis. `note` is a server-written line
     (never model text) added after the requester line."""
+    # Publish this run's deadline so slow tools (edr_query) can size their own waits to fit inside it.
+    with run_budget.deadline_in(spec.wall_clock_s):
+        return _run_specialist(spec, question, context, actor, request_id, note=note)
+
+
+def _run_specialist(spec: Specialist, question: str, context: str, actor: str, request_id: str, *,
+                    note: str = "") -> str:
     started = time.monotonic()
     brief = f"Request from Jarvis on behalf of Slack user {actor}."
     if note:
@@ -125,15 +139,17 @@ def run_specialist(spec: Specialist, question: str, context: str, actor: str, re
         brief += f"\n\n<context>\n{context.strip()}\n</context>"
     messages: list[dict] = [{"role": "user", "content": brief}]
     system = [{"type": "text", "text": spec.prompt, "cache_control": {"type": "ephemeral"}}]
-    tool_calls = 0
+    tool_calls = 0    # adapter tools this process runs (tool_use)
+    web_calls = 0     # web_search / web_fetch that Anthropic runs (server_tool_use), including ones a code run makes
+    code_runs = 0     # code_execution steps (the web tools' dynamic filtering runs code server-side)
     web_flagged = 0
     response = None
     seen_public, seen_internal = _tokens(brief), set()
 
     for iteration in range(1, spec.max_iterations + 1):
-        if time.monotonic() - started > WALL_CLOCK_S:
+        if time.monotonic() - started > spec.wall_clock_s:
             _audit("specialist_timeout", specialist=spec.key, request_id=request_id, actor=actor, iteration=iteration)
-            return (f"The {spec.title} specialist ran out of time after {tool_calls} tool calls. "
+            return (f"The {spec.title} specialist ran out of time after {tool_calls + web_calls} tool calls. "
                     + (f"Its last notes:\n{_text(response.content)}" if response else "It produced no answer."))
         try:
             response = _client.beta.messages.create(
@@ -171,8 +187,11 @@ def run_specialist(spec: Specialist, question: str, context: str, actor: str, re
                 args = block.input if isinstance(block.input, dict) else {}
                 flags = []
                 if block.name in ("web_search", "web_fetch"):
+                    web_calls += 1
                     flags = screen_web_query(str(args.get("query") or args.get("url") or ""),
                                              seen_internal - seen_public)
+                elif block.name.endswith("code_execution"):
+                    code_runs += 1
                 web_flagged += bool(flags)
                 _audit("web_call", specialist=spec.key, request_id=request_id, actor=actor, tool=block.name,
                        args=block.input, **({"possible_internal": flags} if flags else {}))
@@ -227,6 +246,7 @@ def run_specialist(spec: Specialist, question: str, context: str, actor: str, re
                 + _text(response.content if response else []))
 
     _audit("specialist_done", specialist=spec.key, request_id=request_id, actor=actor, tool_calls=tool_calls,
-           web_flagged=web_flagged, seconds=round(time.monotonic() - started, 1))
+           web_calls=web_calls, code_runs=code_runs, web_flagged=web_flagged,
+           seconds=round(time.monotonic() - started, 1))
     reply = _text(response.content) if response else ""
     return reply[:MAX_RESULT_CHARS] or f"The {spec.title} specialist returned no text."
