@@ -21,18 +21,22 @@ settings go in `hermes/managed/.env`; credentials go in the secret. Copy the `.e
 
 ## Architecture
 
-```
-Slack (Socket Mode) ──► jarvis-hermes container (UID 10000, no security-tool credentials)
-                          ├─ main agent: SOUL.md + config.yaml (Anthropic model)
-                          ├─ jarvis_guard plugin: requester/workspace checks, signing, Slack tools
-                          └─ MCP over a private Docker bridge (bearer token + HMAC-signed jarvis_auth)
-                               ▼
-                        jarvis-tools container (UID 10001, holds the security-tool credentials)
-                          ├─ ask_<domain>_specialist: one Claude tool-use loop per security domain
-                          │     └─ domain tools (edr_*, idp_*, ...) ──► your adapter ──► product API
-                          ├─ direct reads: tickets, wiki, enterprise search
-                          └─ page_security_oncall: one alert on a dedicated on-call service (writers only)
-```
+![Jarvis architecture: Slack messages reach the Hermes gateway on a private AWS host; the main agent's tool calls pass through the jarvis_guard plugin, which signs each one; jarvis-tools verifies the signature, applies server-side gates and runs a specialist or direct tool, which reaches your product through a domain adapter.](docs/architecture.svg)
+
+A request moves through it like this:
+
+1. An allowlisted analyst, or the alert pipeline's bot in a bot channel, @-mentions Jarvis in the pinned Slack
+   workspace. Hermes receives it over Socket Mode, an outbound connection, so the host has no inbound ports.
+2. The main agent (Claude, with the `SOUL.md` persona) decides which specialists or tools to call.
+3. Every call passes through `jarvis_guard`, which binds the turn to one requester, pins the workspace, and signs the
+   call with a per-boot HMAC key (`jarvis_auth`).
+4. jarvis-tools refuses any call without a valid, fresh, unused signature, then applies its gates from the signed
+   requester: who may write, who may read source code, which alert IDs automatic actions may touch, and paging caps.
+5. A specialist runs its own Claude loop with only its domain's tools and returns a finished answer. Its tools reach
+   your product through that domain's adapter.
+
+The two containers never share security-tool credentials: `jarvis-secrets` splits one Secrets Manager secret into a
+Hermes file (Slack and Anthropic keys) and a jarvis-tools file (Anthropic and security-tool keys).
 
 ### Domains, contracts and adapters
 
