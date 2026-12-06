@@ -1,6 +1,7 @@
 """EDR: EXAMPLE read adapter (skeleton).
 
-Implements the read interface from ``providers/__init__.py`` against ``contract.TOOLS``. Generic input validation is
+Implements the read interface from ``providers/__init__.py`` against ``contract.TOOLS`` (and ``contract.APP_TOOLS``,
+the app review specialist's inventory read). Generic input validation is
 real (required parameters, types, caps, one-value-per-call, time-window rules) so the contract tests exercise it;
 every vendor call is a stub returning ``status: not_implemented``. Copy this file to ``<your_product>.py``, replace
 each ``# TODO: call your vendor API`` with real calls, put your query-language primer in ``QUERY_PRIMER``, register the
@@ -32,11 +33,17 @@ QUERY_PRIMER = "(document your query syntax here)"
 
 TOOLS = contract.with_primer(contract.TOOLS, "edr_query", QUERY_PRIMER)
 TOOL_NAMES = contract.TOOL_NAMES
+APP_TOOLS = contract.APP_TOOLS
+APP_TOOL_NAMES = contract.APP_TOOL_NAMES
 
 NOT_IMPLEMENTED_NEXT_STEP = "Say this lookup isn't implemented in this deployment; never invent results."
 _HASH_RE = re.compile(r"[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}", re.ASCII)
 _ISO_OFFSET = re.compile(r".*(?:Z|[+-]\d{2}:\d{2})", re.I | re.ASCII | re.S)
 _CONSOLE_ID = contract.make_auto_id_pattern(os.environ.get(f"{contract.PREFIX}_CONSOLE_URL"))
+#: A chat link wrapper around a name that looks like a domain (chat apps link "Name.app"): keep the visible label.
+_CHAT_LINK = re.compile(r"<(?:https?|mailto):[^|>\s]*\|([^>]*)>|<(?:https?://|mailto:)([^|>\s]+)>")
+_EDGE_QUOTES = re.compile(r"^[`\"'*]+|[`\"'*]+$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class ToolError(Exception):
@@ -269,6 +276,27 @@ def validate_query(args: dict) -> dict:
             "max_rows": clamp_int(args, ("max_rows",), contract.DEFAULT_QUERY_ROWS, 1, contract.MAX_QUERY_ROWS)}
 
 
+def _app_field(args: dict, key: str, label: str) -> str:
+    raw = args.get(key)
+    if isinstance(raw, list):
+        if len(raw) != 1:
+            raise invalid(f"One {label} per call (got {len(raw)}). Look apps up one at a time.")
+        raw = raw[0]
+    v = _EDGE_QUOTES.sub("", text(raw)).strip()
+    v = _EDGE_QUOTES.sub("", _CHAT_LINK.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), v)).strip()
+    if not v:
+        raise invalid(f"`{key}` is required: the {label} exactly as the inventory report shows it.")
+    if _CONTROL.search(v) or len(v) > contract.MAX_APP_FIELD:
+        raise invalid(f"`{key}` must be 1-{contract.MAX_APP_FIELD} characters with no control characters.")
+    return v
+
+
+def validate_app_hosts(args: dict) -> dict:
+    return {"app_name": _app_field(args, "app_name", "app name"),
+            "publisher": _app_field(args, "publisher", "publisher (vendor)"),
+            "limit": clamp_int(args, ("limit",), contract.DEFAULT_APP_HOSTS, 1, contract.MAX_APP_HOSTS)}
+
+
 # --- tools (stubs) ---------------------------------------------------------------------------------------------------
 
 def _get_alert(c: ExampleClient, args: dict) -> dict:
@@ -301,7 +329,20 @@ def _query(c: ExampleClient, args: dict) -> dict:
     # TODO: call your vendor API: submit the query for the window (resolved on the server clock), poll until done
     # within a time budget, return columns/rows capped at max_rows. Guardrails: a query still running at the budget
     # is `status: timeout` (cancel it); a syntax/API error is `error` (NOT zero rows); never rewrite the user's query.
+    # Budget: inside a specialist run, min(contract.QUERY_MAX_BUDGET_S, run_budget.seconds_left() -
+    # contract.QUERY_RESERVE_S); below contract.QUERY_MIN_BUDGET_S don't submit (status timeout, "write your answer
+    # now"). A result that filled the query's own row-limit stage is partial: truncated + limit_reached + next_step.
     return not_implemented("edr_query", **v)
+
+
+def _app_hosts(c: ExampleClient, args: dict) -> dict:
+    v = validate_app_hosts(args)
+    # TODO: call your vendor API: the devices whose application inventory has exactly this name and publisher, most
+    # recently detected first, `limit` rows; if none and the name has no bundle suffix, retry ONCE with it (report
+    # both in `searched`). Then ONE device-details request for all returned device IDs to add each host's last user;
+    # if that fails, list the hosts without users and say so in `notes`. A failed inventory call is `error` ("the
+    # inventory could not be searched"), never `not_found`.
+    return not_implemented("edr_app_hosts", **v)
 
 
 _DISPATCH: dict[str, Callable[[ExampleClient, dict], dict]] = {
@@ -309,8 +350,9 @@ _DISPATCH: dict[str, Callable[[ExampleClient, dict], dict]] = {
     "edr_list_open_alerts": _list_open_alerts,
     "edr_lookup_device": _lookup_device,
     "edr_query": _query,
+    "edr_app_hosts": _app_hosts,
 }
-assert frozenset(_DISPATCH) == TOOL_NAMES
+assert frozenset(_DISPATCH) == TOOL_NAMES | APP_TOOL_NAMES
 
 
 def run_tool(client: ExampleClient | None, name: str, args: Any, **ctx: Any) -> dict:

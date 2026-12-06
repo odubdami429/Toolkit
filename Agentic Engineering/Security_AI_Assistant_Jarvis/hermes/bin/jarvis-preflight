@@ -35,7 +35,7 @@ for envf in /run/jarvis/hermes.env "$H/managed/.env" "$ORG"; do
 done
 # Credential separation: security-tool credentials go to jarvis-tools only, never into the Hermes container.
 # The generic per-domain credential names jarvis-secrets writes, plus anything that looks like a token or key.
-PREFIXES='(EDR|IDP|SUITE|EMAIL_SECURITY|BRAND_PROTECTION|INSIDER_RISK|TICKETING|ENTERPRISE_SEARCH)'
+PREFIXES='(EDR|IDP|SUITE|EMAIL_SECURITY|BRAND_PROTECTION|INSIDER_RISK|TICKETING|ENTERPRISE_SEARCH|CLOUD_SECURITY|SOURCE_CODE|PAGING)'
 TOOLCRED="^(${PREFIXES}_(API_TOKEN|USERNAME|CLIENT_ID|CLIENT_SECRET|KEY_ID|PRIVATE_KEY_B64)|[A-Z0-9_]*_(API_TOKEN|CLIENT_SECRET)|[A-Z0-9_]*_PRIVATE_KEY[A-Z0-9_]*)="
 if grep -Eq "$TOOLCRED" /run/jarvis/hermes.env; then
   fail "a security-tool credential is in /run/jarvis/hermes.env: $(grep -Eo "$TOOLCRED" /run/jarvis/hermes.env | tr -d = | tr '\n' ' ')"

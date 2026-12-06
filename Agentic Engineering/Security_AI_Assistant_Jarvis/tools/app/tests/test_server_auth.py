@@ -49,8 +49,9 @@ def run(coro_fn, *args):
 # Vendor names that must never reach the model-facing surface or these modules (rot13: this file stays clean too).
 _BANNED_WORDS = [codecs.decode(w, "rot13") for w in (
     "fragvary", "bxgn", "tbbtyr", "fhoyvzr", "qbccry", "pbqr42", "vaplqe", "ngynffvna", "wven", "pbasyhrapr",
-    "cbjredhrel", "qrrc ivfvovyvgl", "fgbelyvar", "ergbby", "pebjqfgevxr")]
-_BANNED_SHORT = [codecs.decode(w, "rot13") for w in ("tjf", "wdy", "pdy", "fqy", "zdy", "f1", "tyrna")]
+    "cbjredhrel", "qrrc ivfvovyvgl", "fgbelyvar", "ergbby", "pebjqfgevxr", "tvgyno", "ovgohpxrg",
+    "cntreqhgl", "bcftravr", "wnzs", "pybhqsyner", "mreb jver", "thneqqhgl", "qrcraqnobg")]
+_BANNED_SHORT = [codecs.decode(w, "rot13") for w in ("tjf", "wdy", "pdy", "fqy", "zdy", "f1", "tyrna", "jvm")]
 _VENDOR = re.compile("|".join([re.escape(w) for w in _BANNED_WORDS]
                               + [r"\b" + re.escape(w) + r"\b" for w in _BANNED_SHORT]), re.I)
 
@@ -163,8 +164,12 @@ def test_direct_budget_exceeded_is_reported(monkeypatch):
 
 SPECIALIST_TOOLS = {"ask_edr_specialist", "ask_idp_specialist", "ask_suite_specialist",
                     "ask_email_security_specialist", "ask_brand_protection_specialist", "ask_insider_risk_specialist",
+                    "ask_cloud_security_specialist", "ask_source_code_specialist", "ask_app_review_specialist",
                     "ask_web_research"}
+READ_ONLY_SPECIALISTS = {"ask_cloud_security_specialist", "ask_source_code_specialist", "ask_app_review_specialist",
+                         "ask_web_research"}
 DIRECT_TOOLS = set(server.DIRECT_CAPS)
+ACTION_TOOLS = {"page_security_oncall"}
 WRITE_NAMES = {
     "edr": {"edr_close_alert", "edr_add_hash_exclusion", "edr_add_hash_blocklist", "edr_add_path_exclusion",
             "edr_network_contain", "edr_initiate_scan"},
@@ -189,7 +194,7 @@ def _all_model_facing_tools() -> list[dict]:
 
 
 def test_every_tool_is_registered():
-    assert set(_mcp_tools()) == SPECIALIST_TOOLS | DIRECT_TOOLS
+    assert set(_mcp_tools()) == SPECIALIST_TOOLS | DIRECT_TOOLS | ACTION_TOOLS
 
 
 def test_tool_names_and_descriptions_are_vendor_neutral():
@@ -204,7 +209,7 @@ def test_tool_names_and_descriptions_are_vendor_neutral():
 
 def test_server_modules_are_vendor_neutral():
     here = Path(server.__file__).resolve().parent
-    for f in ("server.py", "specialist.py", "web_tools.py"):
+    for f in ("server.py", "specialist.py", "web_tools.py", "run_budget.py"):
         text = (here / f).read_text(encoding="utf-8")
         assert not [m.group(0) for m in _VENDOR.finditer(text)], f
         assert "vendor" + "_call" not in text, f  # the audit event is tool_call
@@ -212,9 +217,10 @@ def test_server_modules_are_vendor_neutral():
 
 def test_specialist_tool_descriptions_offer_writes():
     tools = _mcp_tools()
-    for name in SPECIALIST_TOOLS - {"ask_web_research"}:
+    for name in SPECIALIST_TOOLS - READ_ONLY_SPECIALISTS:
         assert "authorized writers" in tools[name].description and "read-only" not in tools[name].description.lower()
-    assert "Read-only" in tools["ask_web_research"].description
+    for name in READ_ONLY_SPECIALISTS:
+        assert "Read-only" in tools[name].description and "authorized writers" not in tools[name].description
 
 
 def test_direct_tool_parameters_and_descriptions():
@@ -239,23 +245,25 @@ def test_direct_description_fallback_when_a_domain_is_off(monkeypatch):
 
 def test_specialists_by_domain():
     assert set(server.SPECIALISTS) == {"edr", "idp", "productivity_suite", "email_security", "brand_protection",
-                                       "insider_risk", "web_research"}
+                                       "insider_risk", "cloud_security", "source_code", "app_review", "web_research"}
     assert {k: s.max_iterations for k, s in server.SPECIALISTS.items()} == {
         "edr": 50, "idp": 30, "productivity_suite": 30, "email_security": 30, "brand_protection": 40,
-        "insider_risk": 40, "web_research": 10}
+        "insider_risk": 40, "cloud_security": 30, "source_code": 40, "app_review": 40, "web_research": 10}
     assert server.SPECIALISTS["web_research"].title == "Web research"
+    assert server.SPECIALISTS["app_review"].title == "App review"
     for k, s in server.SPECIALISTS.items():
-        if k != "web_research":
+        if k not in ("web_research", "app_review"):
             assert s.title == server.providers.DOMAINS[k].title
     internal = {"search_tickets", "get_ticket_details", "search_wiki", "get_wiki_page_details", "enterprise_search",
                 "enterprise_chat", "enterprise_read_document"}
-    for k in ("edr", "brand_protection", "insider_risk"):
+    for k in ("edr", "brand_protection", "insider_risk", "app_review"):
         s = server.SPECIALISTS[k]
         names = [t["name"] for t in s.tools]
         assert len(names) == len(set(names)), k
         assert internal | {"web_search", "web_fetch"} <= set(names)
-        assert s.acts_as_requester and s.internal_tools == internal
-        assert set(server.ADAPTERS[k].read.TOOL_NAMES) <= set(names)
+        assert s.acts_as_requester and internal <= s.internal_tools
+        if k != "app_review":
+            assert s.internal_tools == internal and set(server.ADAPTERS[k].read.TOOL_NAMES) <= set(names)
     assert "irm_check_ai_entitlement" in {t["name"] for t in server.SPECIALISTS["insider_risk"].tools}
     for k in ("idp", "productivity_suite", "email_security"):
         s = server.SPECIALISTS[k]
@@ -418,7 +426,7 @@ def test_unconfigured_domain_returns_not_configured(monkeypatch):
         if domain == "web_research":
             continue
         out = json.loads(run(server._run_specialist, tool, server.SPECIALISTS[domain], "q", "", signed(tool)))
-        title = server.providers.DOMAINS[domain].title
+        title = server._title(domain)
         assert out == {"status": "error", "error": f"{title} is not configured on this host",
                        "next_step": f"Say the {title} specialist is unavailable; never invent results."}
     assert called == []
@@ -1148,3 +1156,159 @@ def test_alert_bot_note():
     assert note.endswith(server.DOMAIN_WRITES["edr"].module.AUTO_NOTE + T1 + ".")
     assert "recommend only" in server._alert_bot_note(BOT, [], "edr")
     assert "recommend only" in server._alert_bot_note(BOT, [T1], "idp")
+
+
+# --- cloud security, source code and app review specialists ------------------------------------------------------
+
+def test_new_specialists_tool_sets():
+    cloud = server.SPECIALISTS["cloud_security"]
+    cloud_names = set(server.ADAPTERS["cloud_security"].read.TOOL_NAMES)
+    assert {t["name"] for t in cloud.tools} == cloud_names | {"web_search", "web_fetch"}
+    assert cloud.internal_tools == cloud_names and not cloud.acts_as_requester  # every result feeds the web screen
+    code = server.SPECIALISTS["source_code"]
+    assert {t["name"] for t in code.tools} == set(server.ADAPTERS["source_code"].read.TOOL_NAMES)  # no web, no internal
+    search = next(t for t in code.tools if t["name"] == "code_search")
+    assert search == next(t for t in server.ADAPTERS["source_code"].read.TOOLS if t["name"] == "code_search")
+    apps = server.SPECIALISTS["app_review"]
+    names = {t["name"] for t in apps.tools}
+    assert names == ({"edr_app_hosts", "edr_lookup_device", "edr_query", "web_search", "web_fetch"}
+                     | server.INTERNAL_TOOL_NAMES)
+    assert not names & {"edr_get_alert", "edr_close_alert", "edr_network_contain"}
+    assert {"edr_app_hosts", "edr_lookup_device"} <= apps.internal_tools and "edr_query" not in apps.internal_tools
+    assert "edr_app_hosts" not in {t["name"] for t in server.SPECIALISTS["edr"].tools}
+
+
+def test_wall_clocks():
+    assert server.SPECIALISTS["edr"].wall_clock_s == server.MAX_WALL_CLOCK_S == 600
+    import specialist
+    for k, s in server.SPECIALISTS.items():
+        assert s.wall_clock_s <= server.MAX_WALL_CLOCK_S, k
+        if k != "edr":
+            assert s.wall_clock_s == specialist.WALL_CLOCK_S == 480, k
+    # A call signed at dispatch may wait behind others for most of the Hermes turn deadline: the skew window covers it.
+    assert server.MAX_SKEW_S >= server.MAX_WALL_CLOCK_S + 60
+    assert server.verify_auth("enterprise_search", signed(ts=int(time.time()) - 700))[1] is None
+
+
+def test_app_review_reads_go_to_the_edr_adapter(clean):
+    got = record_reads(clean, "edr")
+    seen = ask(clean, "app_review", actor=READER, email="r@acme.example")
+    assert seen["out"] == "ok" and seen["note"] == ""
+    assert seen["run"]("edr_app_hosts", {"app_name": "R.app", "publisher": "P"}) == {"status": "ok"}
+    assert seen["run"]("edr_query", {"query": "x"}) == {"status": "ok"}
+    assert [n for n, _, _ in got] == ["edr_app_hosts", "edr_query"] and all(c == {} for _, _, c in got)
+    for name in ("edr_get_alert", "edr_close_alert", "cloud_search_issues"):
+        assert seen["run"](name, {})["status"] == "error"
+    assert len(got) == 2
+    clean.setitem(server.CLIENTS, "edr", None)  # no EDR: no app review
+    out = json.loads(run(server._run_specialist, "ask_app_review_specialist", server.SPECIALISTS["app_review"], "q",
+                         "", signed("ask_app_review_specialist")))
+    assert out["error"] == "App review is not configured on this host"
+
+
+def test_app_review_prompt_takes_the_edr_providers_addendum(monkeypatch, tmp_path):
+    root = tmp_path / "specialists"
+    (root / "app_review" / "providers").mkdir(parents=True)
+    (root / "app_review" / "prompt.md").write_text("Apps for {{ORG_NAME}}.", encoding="utf-8")
+    (root / "app_review" / "providers" / "example.md").write_text("EDR query example.", encoding="utf-8")
+    monkeypatch.setattr(server, "HERE", tmp_path)
+    assert server._prompt("app_review") == "Apps for Acme Corp.\n\nEDR query example."
+
+
+def test_cloud_security_reads_route_to_its_adapter(clean):
+    got = record_reads(clean, "cloud_security")
+    seen = ask(clean, "cloud_security", actor=READER, email="r@acme.example")
+    assert seen["run"]("cloud_get_issue", {"issue_id": "abc-123"}) == {"status": "ok"}
+    assert got == [("cloud_get_issue", {"issue_id": "abc-123"}, {})]
+    assert not seen["names"] & {"search_tickets", "enterprise_search"}
+
+
+@pytest.mark.parametrize("actor,email,allowed", [(WRITER, EMAIL, True), (WRITER2, "w2@acme.example", True),
+                                                 (BOT, "", True), (READER, "r@acme.example", False),
+                                                 ("U00000000Z9", "z@acme.example", False)])
+def test_source_code_only_for_security_engineers_and_trigger_bots(clean, caplog, actor, email, allowed):
+    with caplog.at_level(logging.INFO, logger="jarvis_tools"):
+        seen = ask(clean, "source_code", actor=actor, email=email)
+    if allowed:
+        assert seen["out"] == "ok" and seen["actor"] == actor
+    else:
+        out = json.loads(seen["out"])
+        assert out["status"] == "refused" and "security engineers" in out["reason"] and "names" not in seen
+        line = next(json.loads(r.getMessage()) for r in caplog.records if '"refused"' in r.getMessage())
+        assert line["reason"] == "source_code_not_authorized" and line["actor"] == actor
+
+
+def test_source_code_gate_runs_after_auth(clean):
+    out = json.loads(run(server._run_specialist, "ask_source_code_specialist", server.SPECIALISTS["source_code"],
+                         "q", "", None))
+    assert out["status"] == "refused" and "jarvis_auth" in out["reason"]
+
+
+# --- enterprise search as the service account on alert-bot requests ---------------------------------------------
+
+@pytest.fixture
+def search_bot(clean):
+    clean.setattr(server, "ENTERPRISE_SEARCH_BOT_ENABLED", True)
+    return clean
+
+
+def test_alert_bot_searches_as_the_service_account(search_bot, caplog):
+    got = record_reads(search_bot, "enterprise_search")
+    for domain in ("edr", "brand_protection", "insider_risk", "app_review"):
+        seen = ask(search_bot, domain, actor=BOT, email="")
+        assert server.ENTERPRISE_SEARCH_TOOL_NAMES <= seen["names"], domain
+        assert seen["note"].endswith(server.ENTERPRISE_SEARCH_BOT_NOTE), domain
+        assert "svc-security@acme.example" in seen["note"] and server.NO_ENTERPRISE_SEARCH_NOTE not in seen["note"]
+        with caplog.at_level(logging.INFO, logger="jarvis_tools"):
+            assert seen["run"]("enterprise_search", {"query": "hash"}) == {"status": "ok"}
+    assert [c for _, _, c in got] == [{"act_as": "svc-security@acme.example"}] * 4
+    lines = [json.loads(r.getMessage()) for r in caplog.records if "enterprise_search_bot_call" in r.getMessage()]
+    assert len(lines) == 4 and {ln["act_as"] for ln in lines} == {"svc-security@acme.example"}
+    assert lines[0]["query"] == "hash" and lines[0]["actor"] == BOT
+
+
+def test_service_account_calls_are_capped_per_request(search_bot):
+    record_reads(search_bot, "enterprise_search")
+    seen = ask(search_bot, "edr", actor=BOT, email="")
+    for tool, cap in server.ENTERPRISE_SEARCH_BOT_CAPS.items():
+        outs = [seen["run"](tool, {"query": "x", "message": "x", "url": "https://d.example.test/1"})["status"]
+                for _ in range(cap + 2)]
+        assert outs == ["ok"] * cap + ["budget_exceeded"] * 2, tool
+    # Other tools are not counted.
+    assert seen["run"]("search_tickets", {"query": "x"})["status"] != "budget_exceeded"
+    # Each request has its own budget.
+    assert ask(search_bot, "edr", actor=BOT, email="")["run"]("enterprise_chat", {"message": "x"})["status"] == "ok"
+
+
+def test_service_account_never_for_people_or_when_off(search_bot):
+    got = record_reads(search_bot, "enterprise_search")
+    seen = ask(search_bot, "edr", actor=READER, email="r@acme.example")
+    assert seen["note"] == "" and seen["run"]("enterprise_search", {"query": "x"}) == {"status": "ok"}
+    assert got[-1][2] == {"act_as": "r@acme.example"}
+    seen = ask(search_bot, "edr", actor=READER, email="")  # a person without an email is not the bot
+    assert not seen["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES
+    assert seen["note"] == server.NO_ENTERPRISE_SEARCH_NOTE
+    for off in ((server, "ENTERPRISE_SEARCH_BOT_ENABLED", False),):
+        search_bot.setattr(*off)
+        seen = ask(search_bot, "edr", actor=BOT, email="")
+        assert not seen["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES
+        assert seen["note"].endswith(server.NO_ENTERPRISE_SEARCH_NOTE)
+    search_bot.setattr(server, "ENTERPRISE_SEARCH_BOT_ENABLED", True)
+    search_bot.setitem(server.CLIENTS, "enterprise_search", None)
+    assert not ask(search_bot, "edr", actor=BOT, email="")["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES
+
+
+def test_service_account_must_be_an_org_email():
+    assert server.may_act_as("svc-security@acme.example")
+    for bad in ("", "svc@evil.example", "SVC@acme.example", "svc@acme.example.evil.example"):
+        assert not server.may_act_as(bad)
+
+
+def test_service_account_writes_stay_attributed_to_the_bot(search_bot):
+    w = fake_writes(search_bot, "edr")
+    search_bot.setattr(server, "AUTO_ENABLED", True)
+    post = f"New alert {server.os.environ['EDR_CONSOLE_URL']}/alerts/ABCDE12345"
+    seen = ask(search_bot, "edr", actor=BOT, email="", alert_post=post)
+    r = seen["run"]("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive",
+                                        "note": "Benign: signed updater, 99% confidence, ticket SEC-1."})
+    assert r["status"] == "ok" and "svc-security" not in w.calls[0][2] and BOT in w.calls[0][2]

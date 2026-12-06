@@ -349,7 +349,7 @@ def _patch_mentions_when_loaded(timeout_s: float = 120.0) -> None:
     """Hermes imports the Slack adapter after plugins register but before Slack connects: poll until it's there."""
     deadline = time.monotonic() + timeout_s
     while not _patch_mentions() and time.monotonic() < deadline:
-        time.sleep(0.1)
+        time.sleep(0.1)  # nosemgrep: arbitrary-sleep - bounded poll for the adapter import, deadline above
     if not _mentions_patched:
         _log.info(json.dumps({"jarvis_guard": "mention_ids_not_patched"}, sort_keys=True))
 

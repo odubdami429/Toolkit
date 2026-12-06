@@ -30,7 +30,8 @@ Slack (Socket Mode) ──► jarvis-hermes container (UID 10000, no security-to
                         jarvis-tools container (UID 10001, holds the security-tool credentials)
                           ├─ ask_<domain>_specialist: one Claude tool-use loop per security domain
                           │     └─ domain tools (edr_*, idp_*, ...) ──► your adapter ──► product API
-                          └─ direct reads: tickets, wiki, enterprise search
+                          ├─ direct reads: tickets, wiki, enterprise search
+                          └─ page_security_oncall: one alert on a dedicated on-call service (writers only)
 ```
 
 ### Domains, contracts and adapters
@@ -49,12 +50,22 @@ adapter, `<PREFIX>_BASE_URL` and credentials are all set; otherwise its tools sa
 | Email security | `ask_email_security_specialist` | `email_` | message search, raw message, platform analysis, action status | quarantine/trash/banner/restore, block sender |
 | Brand protection | `ask_brand_protection_specialist` | `brand_` | alerts, URL scans | archive, mark taken down |
 | Insider risk | `ask_insider_risk_specialist` | `irm_` | alerts, file events, sanctioned-AI entitlement (via the IdP) | close an alert with a disposition and note |
+| Cloud security | `ask_cloud_security_specialist` | `cloud_` | issues (risk paths, threat detections, misconfigurations), vulnerability findings, inventory, cloud accounts, detections, the cloud audit trail | none |
+| Source code | `ask_source_code_specialist` (security engineers and trigger bots only) | `code_` | pull requests with redacted patches, commits, files, code search, repo facts | none |
+| App review | `ask_app_review_specialist` | EDR `edr_app_hosts` | installed applications on managed endpoints (the EDR's application inventory), device lookup, telemetry; tickets, wiki, enterprise search, web | none |
 | Web research | `ask_web_research` | `web_` | public threat intel (Anthropic server-side search/fetch) | none |
 | Ticketing / wiki | direct tools | `search_tickets`, `get_ticket_details`, `search_wiki`, `get_wiki_page_details` | tickets and wiki pages | none |
-| Enterprise search | direct tools | `enterprise_` | internal docs and chat, as the requester | none |
+| Enterprise search | direct tools | `enterprise_` | internal docs and chat, as the requester (or a reviewed service account on alert-bot requests, if configured) | none |
+| On-call paging | direct tool | `page_` | none | `page_security_oncall`: one alert on a dedicated on-call service |
 
 Each contract documents its tools' return envelopes, the guardrails an implementation must enforce, the credential
 scope it needs and, where the domain has one, its automatic-action policy for alert-bot posts.
+
+**Exposure hunts.** "Are we affected by CVE-…?", a vendor advisory, a blog link, or a threat-intel post from the alert
+pipeline starts an exposure hunt: a Hermes skill (`hermes/skills/exposure-hunt/SKILL.md`) that calls web research and
+cloud security first (plus the identity provider, app review and source code specialists when they apply), then an
+EDR fleet hunt with the fixed versions found, and replies with one verdict per vulnerability (*Affected*, *Present,
+version unconfirmed*, *No evidence found*, *Hunt incomplete*; never "not affected").
 
 ### Implementing an adapter
 
@@ -93,10 +104,13 @@ tools/app/tests/                             contract and server tests
 - **Credential separation:** security-tool credentials go only to the jarvis-tools container. `jarvis-preflight` refuses to
   start Hermes if one shows up in its environment.
 - **Who may ask:** only Slack users in `SLACK_ALLOWED_USERS`, only in the pinned workspace, only with an @-mention.
-  Only users in `JARVIS_WRITERS` can trigger writes, and the server decides this from the guard-signed requester,
-  never from model text. Writes are capped and audited, and the secret holds kill switches for them.
-- **Alert bots:** an alert pipeline's bot (`JARVIS_TRIGGER_BOTS`) can start triage only in `JARVIS_BOT_CHANNELS`,
-  under an hourly cap. Automatic actions apply only to alert IDs the guard reads from the bot's own unedited post.
+  Only users in `JARVIS_WRITERS` can trigger writes or page the on-call, and only they (plus the trigger bots'
+  exposure hunts) can reach the source code specialist. The server decides all of this from the guard-signed
+  requester, never from model text. Writes and pages are capped and audited, and the secret holds kill switches for
+  them.
+- **Alert bots:** an alert pipeline's bot (`JARVIS_TRIGGER_BOTS`) can start triage, app reviews and exposure hunts
+  only in `JARVIS_BOT_CHANNELS`, under an hourly cap. Automatic actions apply only to alert IDs the guard reads from
+  the bot's own unedited post.
 - **Fail closed:** jarvis-tools refuses any call without a valid, fresh, unused `jarvis_auth` signature. A canary
   stops Hermes if the guard plugin didn't load before Slack connected.
 
@@ -181,7 +195,7 @@ Use these for an egress allowlist and for product IP allowlists (with `nat_publi
 ## Tests
 
 ```sh
-python -m pytest -q hermes/tests                       # guard plugin (stdlib + pytest)
+python -m pytest -q hermes/tests                       # guard plugin, config and skills (pytest; PyYAML for the last two)
 # jarvis-tools, including the contract tests every adapter must pass
 docker build -t jarvis-tools:local tools && \
   docker run --rm --entrypoint sh -e HOME=/tmp jarvis-tools:local \

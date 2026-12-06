@@ -69,7 +69,7 @@ class Impl:
         if self.domain == "insider_risk":
             from providers.insider_risk import ai_entitlement
             return list(ai_entitlement.TOOLS)
-        return []
+        return list(getattr(self.read, "APP_TOOLS", []) or [])  # the EDR's app-inventory read (app review)
 
     def all_tools(self) -> list[dict]:
         return self.read_tools() + self.list_tools() + self.write_tools() + self.auto_tools()
@@ -111,8 +111,9 @@ AUTO_IMPLS = [i for i in IMPLS if has_auto(i)]
 _WORDS = [codecs.decode(w, "rot13") for w in (
     "fragvary", "bxgn", "tbbtyr", "fhoyvzr", "qbccry", "pbqr42", "vaplqe", "ngynffvna", "wven", "pbasyhrapr",
     "cbjredhrel", "qrrc ivfvovyvgl", "fgbelyvar", "ergbby", "pebjqfgevxr", "qrsraqre", "pneoba oynpx", "cebbscbvag",
-    "zvzrpnfg", "fcyhax", "freivprabj", "mfpnyre", "argfxbcr")]
-_SHORT = [codecs.decode(w, "rot13") for w in ("tjf", "wdy", "pdy", "fqy", "zdy", "f1", "nfn", "tyrna")]
+    "zvzrpnfg", "fcyhax", "freivprabj", "mfpnyre", "argfxbcr", "tvguho", "tvgyno", "ovgohpxrg", "cntreqhgl",
+    "bcftravr", "wnzs", "pybhqsyner", "mreb jver", "thneqqhgl", "qrcraqnobg")]
+_SHORT = [codecs.decode(w, "rot13") for w in ("tjf", "wdy", "pdy", "fqy", "zdy", "f1", "nfn", "tyrna", "jvm")]
 BANNED = re.compile("|".join([re.escape(w) for w in _WORDS] + [r"\b" + re.escape(w) + r"\b" for w in _SHORT]),
                     re.IGNORECASE)
 

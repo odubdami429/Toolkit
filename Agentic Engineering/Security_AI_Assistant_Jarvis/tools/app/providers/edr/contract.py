@@ -1,7 +1,8 @@
 """EDR domain contract (tool prefix ``edr_``, env prefix ``EDR``).
 
 Vendor-neutral specification of what the EDR specialist can do: read alerts, the open-alert backlog, devices and raw
-endpoint telemetry, and six analyst-requested writes (close alerts, hash allowlist, hash blocklist, path exclusion,
+endpoint telemetry (plus one application-inventory read, ``APP_TOOLS``, for the app review specialist), and six
+analyst-requested writes (close alerts, hash allowlist, hash blocklist, path exclusion,
 network containment, full disk scan), one of which (closing as false positive) may also run automatically on the
 alert bot's own posts. An adapter for a real product implements this contract (see ``example.py`` /
 ``example_write.py`` for the skeleton) and must pass ``tests/test_contracts.py`` and ``tests/test_contract_edr.py``.
@@ -65,6 +66,28 @@ verbose?)``
     ``window {start, end, now}``, ``columns``, ``rows``, ``returned_rows``, ``truncated``; ``timeout`` (still running
     when the budget ran out: narrow the window or simplify; the adapter cancels the query); ``error`` (syntax or API
     error; NOT zero rows). Empty ``rows`` is a real "nothing matched".
+    A result that filled the query's OWN row limit (a ``limit N`` stage in the query language) is partial even though
+    every row the back end produced was read: it carries ``truncated: true``, ``limit_reached: N`` and a
+    ``next_step`` saying events past the last row were never read, so nothing may be reported as absent from it.
+    Time budget: inside a specialist run the adapter sizes the query's wait from ``run_budget.seconds_left()`` (at
+    most ``QUERY_MAX_BUDGET_S``, always leaving ``QUERY_RESERVE_S`` for the answer); below ``QUERY_MIN_BUDGET_S`` it
+    doesn't start the query and returns ``timeout`` with a "write your answer now; name this query as not run"
+    ``next_step``. Outside a run it uses its own fixed budget. ``timeout`` messages say how much of the query finished
+    when the product reports progress. An adapter may submit at an interactive priority and resubmit once at a
+    background priority when the product rate-limits the first (report which in an optional ``priority``).
+
+``edr_app_hosts(app_name, publisher, limit?)`` (``APP_TOOLS``: offered to the app review specialist, not the EDR one)
+    Which devices have ONE inventoried application installed: ``app_name`` and ``publisher`` exactly as the
+    product's application inventory shows them (case-sensitive; 1-``MAX_APP_FIELD`` characters, no control
+    characters; one app per call; a chat link wrapper such as ``<http://Name.app|Name.app>`` is unwrapped to its label
+    and surrounding quotes or backticks are stripped). ``limit`` default ``DEFAULT_APP_HOSTS``, max ``MAX_APP_HOSTS``.
+    Returns ``status: found`` / ``not_found`` with ``app_name``, ``publisher``, ``searched`` (names tried: an adapter
+    may retry ONCE with the platform's bundle suffix, e.g. ``.app``, when the bare name finds nothing),
+    ``total_endpoints``, ``hosts [{endpoint, device_id, last_user, version, install_path, installed_at,
+    detected_at, os, device_last_seen, device_decommissioned}]`` (most recently detected first) and ``notes`` (more
+    hosts than listed; ``installed_at`` may be the last update rather than the first install; a failed last-user
+    lookup). ``not_found`` means no device has that exact name and publisher. ``error`` means the inventory could not
+    be searched: never "no host has it".
 
 Write tools (analyst-requested; ``edr_close_alert`` false_positive may also run automatically)
 ---------------------------------------------------------------------------------------------
@@ -128,6 +151,10 @@ Guardrails an implementation MUST enforce
 * A write whose answer was never seen (timeout after sending, 5xx) is ``outcome_unknown``; a request that never left
   (connect error) is a definite failure. Batch writes stop at a time budget and report the rest as not attempted.
 * Results are capped (~40 kB) without dropping entries from ``created``/``failed``/``unknown``.
+* ``edr_query`` never waits past the specialist run's deadline (``run_budget``), and flags a result that filled the
+  query's own row limit as partial (``truncated`` + ``limit_reached``) instead of returning it as complete.
+* ``edr_app_hosts`` is GET-only like the other reads; the device-details call that adds each host's last user is one
+  request for all hosts, and its failure degrades to a note, never to a failed lookup.
 
 Automatic action (alert-bot posts)
 ----------------------------------
@@ -157,6 +184,11 @@ MIN_QUERY_LOOKBACK_H, MAX_QUERY_LOOKBACK_H = 0.25, 2160
 DEFAULT_QUERY_WINDOW_H = 24
 DEFAULT_QUERY_ROWS, MAX_QUERY_ROWS = 200, 1000
 MAX_QUERY_CHARS = 10_000
+#: edr_query time budget inside a specialist run (seconds): the most one query may wait, the time always left for the
+#: answer, and the least worth starting a query with.
+QUERY_MAX_BUDGET_S, QUERY_RESERVE_S, QUERY_MIN_BUDGET_S = 180.0, 60.0, 20.0
+DEFAULT_APP_HOSTS, MAX_APP_HOSTS = 25, 100
+MAX_APP_FIELD = 200
 QUERY_RESULT_TYPES = ("table",)
 
 # --- write caps --------------------------------------------------------------------------------------------------
@@ -268,8 +300,10 @@ TOOLS: list[dict] = [
             f"{DEFAULT_QUERY_WINDOW_H} hours. NEVER guess the current date: for relative ranges (\"last 7 days\") "
             "pass `lookback_hours` (e.g. 168) and omit the datetimes; the tool resolves the window on the server "
             "clock. Returns `columns` and `rows`. Empty rows are normal and mean nothing matched: do not retry the "
-            "same query. On `status: \"timeout\"` narrow the window or simplify the query; on `status: \"error\"` "
-            "the message says what to fix. Read-only. Query syntax: " + PRIMER_SLOT),
+            "same query. `truncated: true` (with `limit_reached` when the query's own row limit was filled) means the "
+            "result is partial: events past the last row were not read, so never report something as absent from "
+            "it. On `status: \"timeout\"` narrow the window or simplify the query; on `status: \"error\"` the "
+            "message says what to fix. Read-only. Query syntax: " + PRIMER_SLOT),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -292,6 +326,31 @@ TOOLS: list[dict] = [
 ]
 
 LIST_TOOLS: list[dict] = []
+
+#: Reads for the app review specialist (not offered to the EDR specialist), run by the same read adapter.
+APP_TOOLS: list[dict] = [
+    {
+        "name": "edr_app_hosts",
+        "description": (
+            "Read-only. Which EDR-managed devices have one installed application (from the EDR's application "
+            "inventory), with each host's last user, the app version, install path, install and detection dates. "
+            "`app_name` and `publisher` must match the inventory exactly (case-sensitive, including a bundle suffix "
+            "such as \".app\"); copy both from the installed-apps report. `not_found` means no device has that exact "
+            "name and publisher; `error` means the inventory couldn't be searched, never that no host has it."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "app_name": {"type": "string", "description": "The application name exactly as inventoried, e.g. "
+                             "\"Example Recorder.app\"."},
+                "publisher": {"type": "string", "description": "The publisher (vendor) exactly as inventoried, e.g. "
+                              "\"Example Software Ltd\"."},
+                "limit": {"type": "number", "description": f"Max hosts to return, default {DEFAULT_APP_HOSTS}, max "
+                          f"{MAX_APP_HOSTS}."},
+            },
+            "required": ["app_name", "publisher"],
+        },
+    },
+]
 
 _RECORDED = "The tool records the verified requester itself; any \"requested by\" text you write is replaced with it."
 
@@ -438,14 +497,15 @@ WRITE_TOOLS: list[dict] = [
 ]
 
 TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
+APP_TOOL_NAMES = frozenset(t["name"] for t in APP_TOOLS)
 LIST_TOOL_NAMES = frozenset(t["name"] for t in LIST_TOOLS)
 WRITE_TOOL_NAMES = frozenset(t["name"] for t in WRITE_TOOLS)
-ALL_TOOL_NAMES = TOOL_NAMES | LIST_TOOL_NAMES | WRITE_TOOL_NAMES
+ALL_TOOL_NAMES = TOOL_NAMES | APP_TOOL_NAMES | LIST_TOOL_NAMES | WRITE_TOOL_NAMES
 
 
 def tool(name: str) -> dict[str, Any] | None:
     """The schema for one tool of this domain, or None."""
-    return next((t for t in TOOLS + LIST_TOOLS + WRITE_TOOLS if t["name"] == name), None)
+    return next((t for t in TOOLS + APP_TOOLS + LIST_TOOLS + WRITE_TOOLS if t["name"] == name), None)
 
 
 def with_primer(tools: list[dict], name: str, primer: str) -> list[dict]:
