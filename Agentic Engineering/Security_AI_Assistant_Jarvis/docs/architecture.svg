@@ -1,0 +1,190 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 924" width="960" height="924" role="img" aria-labelledby="title desc">
+  <title id="title">Jarvis architecture</title>
+  <desc id="desc">Slack messages reach the Hermes gateway on an AWS host. The main agent's tool calls pass through the jarvis_guard plugin, which signs each one; the jarvis-tools container verifies the signature, applies server-side gates, and runs a specialist or direct tool, which reaches the product through a domain adapter. The two containers hold separate credentials, split from one Secrets Manager secret.</desc>
+  <style>
+    .t { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #1f2328; }
+    .b { font-weight: 600; }
+    .h { font-size: 15px; font-weight: 600; }
+    .m { fill: #59636e; }
+    .sm { font-size: 11px; }
+    .box { fill: #f6f8fa; stroke: #d1d9e0; }
+    .ctr { fill: #ffffff; stroke: #818b98; }
+    .host { fill: none; stroke: #818b98; stroke-dasharray: 7 5; }
+    .acc { fill: #fff1e5; stroke: #bc4c00; stroke-width: 1.5; }
+    .ln { fill: none; stroke: #59636e; stroke-width: 1.5; }
+    .aln { fill: none; stroke: #bc4c00; stroke-width: 2.25; }
+    .head { fill: #59636e; }
+    .ahead { fill: #bc4c00; }
+    .at { fill: #bc4c00; }
+    @media (prefers-color-scheme: dark) {
+      .t { fill: #f0f6fc; }
+      .m { fill: #9198a1; }
+      .box { fill: #151b23; stroke: #3d444d; }
+      .ctr { fill: #0d1117; stroke: #656c76; }
+      .host { stroke: #656c76; }
+      .acc { fill: #2b1a0c; stroke: #f0883e; }
+      .ln { stroke: #9198a1; }
+      .aln { stroke: #f0883e; }
+      .head { fill: #9198a1; }
+      .ahead { fill: #f0883e; }
+      .at { fill: #f0883e; }
+    }
+  </style>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="head"/>
+    </marker>
+    <marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="ahead"/>
+    </marker>
+  </defs>
+
+  <!-- Slack -->
+  <rect x="40" y="16" width="520" height="100" rx="8" class="box"/>
+  <text x="56" y="38" class="t b">Slack (one pinned workspace)</text>
+  <rect x="56" y="50" width="236" height="54" rx="6" class="ctr"/>
+  <text x="72" y="72" class="t b">Analysts</text>
+  <text x="72" y="92" class="t m">allowlisted, @-mention Jarvis</text>
+  <rect x="308" y="50" width="236" height="54" rx="6" class="ctr"/>
+  <text x="324" y="72" class="t b">Alert pipeline bot</text>
+  <text x="324" y="92" class="t m">bot channels only, hourly cap</text>
+
+  <!-- Legend -->
+  <line x1="600" y1="40" x2="648" y2="40" class="aln" marker-end="url(#arra)"/>
+  <text x="662" y="44" class="t">Signed path: the guard signs every</text>
+  <text x="662" y="62" class="t">jarvis-tools call; unsigned calls are refused.</text>
+  <text x="600" y="92" class="t m">Each container holds only its own credentials.</text>
+
+  <!-- Slack <-> gateway -->
+  <line x1="141" y1="104" x2="141" y2="252" class="ln" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <text x="152" y="140" class="t m sm">Socket Mode: events in, replies and Slack lookups out</text>
+
+  <!-- AWS host -->
+  <rect x="20" y="160" width="920" height="630" rx="10" class="host"/>
+  <text x="156" y="182" class="t b">AWS EC2 host: private subnet, no inbound ports, SSM access only, HTTPS out through one NAT</text>
+
+  <!-- jarvis-hermes container -->
+  <rect x="40" y="196" width="360" height="294" rx="8" class="ctr"/>
+  <text x="156" y="220" class="t h">jarvis-hermes container</text>
+  <text x="156" y="238" class="t m">UID 10000 · Slack + Anthropic keys</text>
+
+  <rect x="56" y="252" width="170" height="50" rx="6" class="box"/>
+  <text x="68" y="272" class="t b">Hermes gateway</text>
+  <text x="68" y="290" class="t m">sessions, mention rules</text>
+  <line x1="141" y1="302" x2="141" y2="318" class="ln" marker-end="url(#arr)"/>
+
+  <rect x="56" y="318" width="170" height="156" rx="6" class="box"/>
+  <text x="68" y="340" class="t b">Main agent</text>
+  <text x="68" y="360" class="t m">Claude</text>
+  <text x="68" y="378" class="t m">SOUL.md persona</text>
+  <text x="68" y="396" class="t m">picks specialists,</text>
+  <text x="68" y="414" class="t m">relays their answers</text>
+  <text x="68" y="432" class="t m">exposure-hunt skill</text>
+  <line x1="226" y1="400" x2="242" y2="400" class="ln" marker-end="url(#arr)"/>
+
+  <rect x="242" y="252" width="142" height="222" rx="6" class="acc"/>
+  <text x="252" y="274" class="t b">jarvis_guard</text>
+  <text x="252" y="294" class="t">binds each turn to</text>
+  <text x="252" y="312" class="t">one requester</text>
+  <text x="252" y="330" class="t">pins the workspace</text>
+  <text x="252" y="348" class="t">filters bot triggers</text>
+  <text x="252" y="366" class="t">Slack lookups and</text>
+  <text x="252" y="384" class="t">channel tools</text>
+  <text x="252" y="410" class="t b at">signs every</text>
+  <text x="252" y="428" class="t b at">jarvis-tools call</text>
+  <text x="252" y="446" class="t at">(HMAC, per-boot key)</text>
+
+  <!-- signed call -->
+  <line x1="384" y1="285" x2="540" y2="285" class="aln" marker-end="url(#arra)"/>
+  <text x="461" y="276" class="t m sm" text-anchor="middle">MCP, private bridge</text>
+  <text x="461" y="301" class="t m sm" text-anchor="middle">token + jarvis_auth</text>
+
+  <!-- audit and secrets -->
+  <rect x="40" y="510" width="360" height="70" rx="8" class="box"/>
+  <text x="56" y="532" class="t b">Audit trail (journald, on the host)</text>
+  <text x="56" y="550" class="t m">guard decisions, specialist turns, tool calls,</text>
+  <text x="56" y="568" class="t m">writes, automatic actions, pages</text>
+
+  <rect x="40" y="600" width="360" height="96" rx="8" class="box"/>
+  <text x="56" y="622" class="t b">jarvis-secrets (before each unit starts)</text>
+  <text x="56" y="640" class="t m">splits the secret into two tmpfs env files:</text>
+  <text x="56" y="658" class="t m">hermes.env: Slack and Anthropic keys</text>
+  <text x="56" y="676" class="t m">tools.env: Anthropic and security-tool keys</text>
+
+  <!-- jarvis-tools container -->
+  <rect x="520" y="196" width="400" height="568" rx="8" class="ctr"/>
+  <text x="536" y="220" class="t h">jarvis-tools container</text>
+  <text x="536" y="238" class="t m">UID 10001 · holds the security-tool credentials</text>
+
+  <rect x="540" y="250" width="360" height="70" rx="6" class="acc"/>
+  <text x="552" y="270" class="t b">verify_auth</text>
+  <text x="552" y="288" class="t">HMAC valid · at most 720 s old · never replayed</text>
+  <text x="552" y="306" class="t">unsigned or bypassed calls are refused</text>
+
+  <rect x="540" y="332" width="360" height="106" rx="6" class="box"/>
+  <text x="552" y="352" class="t b">Server-side gates (from the signed requester)</text>
+  <text x="552" y="370" class="t m">writes: JARVIS_WRITERS only, at most 6 per request</text>
+  <text x="552" y="388" class="t m">source code: security engineers and the alert bot</text>
+  <text x="552" y="406" class="t m">automatic actions: only IDs in the bot's signed post</text>
+  <text x="552" y="424" class="t m">paging: writers only, 1 per thread, 3 per hour</text>
+
+  <rect x="540" y="450" width="360" height="152" rx="6" class="box"/>
+  <text x="552" y="470" class="t b">Specialists: each its own Claude loop and tools</text>
+  <g class="t sm">
+    <rect x="552" y="480" width="164" height="20" rx="4" class="ctr"/><text x="634" y="494" text-anchor="middle" class="t sm">EDR</text>
+    <rect x="724" y="480" width="164" height="20" rx="4" class="ctr"/><text x="806" y="494" text-anchor="middle" class="t sm">Identity provider</text>
+    <rect x="552" y="504" width="164" height="20" rx="4" class="ctr"/><text x="634" y="518" text-anchor="middle" class="t sm">Productivity suite</text>
+    <rect x="724" y="504" width="164" height="20" rx="4" class="ctr"/><text x="806" y="518" text-anchor="middle" class="t sm">Email security</text>
+    <rect x="552" y="528" width="164" height="20" rx="4" class="ctr"/><text x="634" y="542" text-anchor="middle" class="t sm">Brand protection</text>
+    <rect x="724" y="528" width="164" height="20" rx="4" class="ctr"/><text x="806" y="542" text-anchor="middle" class="t sm">Insider risk</text>
+    <rect x="552" y="552" width="164" height="20" rx="4" class="ctr"/><text x="634" y="566" text-anchor="middle" class="t sm">Cloud security · read-only</text>
+    <rect x="724" y="552" width="164" height="20" rx="4" class="ctr"/><text x="806" y="566" text-anchor="middle" class="t sm">Source code · read-only</text>
+    <rect x="552" y="576" width="164" height="20" rx="4" class="ctr"/><text x="634" y="590" text-anchor="middle" class="t sm">App review · read-only</text>
+    <rect x="724" y="576" width="164" height="20" rx="4" class="ctr"/><text x="806" y="590" text-anchor="middle" class="t sm">Web research · read-only</text>
+  </g>
+
+  <rect x="540" y="614" width="360" height="62" rx="6" class="box"/>
+  <text x="552" y="634" class="t b">Direct tools (Jarvis calls them itself)</text>
+  <text x="552" y="652" class="t m">tickets and wiki · enterprise search (read-only)</text>
+  <text x="552" y="668" class="t m">page_security_oncall (writers, capped)</text>
+
+  <rect x="540" y="688" width="360" height="62" rx="6" class="box"/>
+  <text x="552" y="708" class="t b">Domain adapters (one per domain, set in org.env)</text>
+  <text x="552" y="726" class="t m">fixed API paths · no redirects · credentials scrubbed</text>
+  <text x="552" y="742" class="t m">ship as skeletons: you implement your own</text>
+
+  <!-- outbound -->
+  <polyline points="400,470 460,470 460,830" class="ln" marker-end="url(#arr)"/>
+  <line x1="520" y1="720" x2="460" y2="720" class="ln"/>
+  <text x="452" y="812" class="t m sm" text-anchor="end">model calls</text>
+
+  <line x1="130" y1="696" x2="130" y2="830" class="ln" marker-start="url(#arr)"/>
+  <text x="138" y="812" class="t m sm">read at start</text>
+
+  <line x1="620" y1="750" x2="620" y2="830" class="ln" marker-end="url(#arr)"/>
+  <text x="628" y="812" class="t m sm">reads, gated writes</text>
+
+  <polyline points="900,645 930,645 930,830" class="ln" marker-end="url(#arr)"/>
+  <text x="922" y="812" class="t m sm" text-anchor="end">trigger event</text>
+
+  <!-- outside the host -->
+  <rect x="20" y="830" width="215" height="78" rx="8" class="box"/>
+  <text x="34" y="852" class="t b">AWS Secrets Manager</text>
+  <text x="34" y="872" class="t m">one JSON secret:</text>
+  <text x="34" y="890" class="t m">credentials, kill switches</text>
+
+  <rect x="255" y="830" width="215" height="78" rx="8" class="box"/>
+  <text x="269" y="852" class="t b">Anthropic API</text>
+  <text x="269" y="872" class="t m">Claude for Jarvis and specialists</text>
+  <text x="269" y="890" class="t m">server-side web search, fetch</text>
+
+  <rect x="490" y="830" width="215" height="78" rx="8" class="box"/>
+  <text x="504" y="852" class="t b">Your security tools</text>
+  <text x="504" y="872" class="t m">EDR, identity provider, suite,</text>
+  <text x="504" y="890" class="t m">cloud, code host, tickets, …</text>
+
+  <rect x="725" y="830" width="215" height="78" rx="8" class="box"/>
+  <text x="739" y="852" class="t b">On-call platform</text>
+  <text x="739" y="872" class="t m">a dedicated Jarvis service;</text>
+  <text x="739" y="890" class="t m">its policy pages the on-call</text>
+</svg>
