@@ -44,6 +44,10 @@ detection means, and who did what in a cloud account.
 - `cloud_search_detections`: runtime and cloud-log detections over the last N hours (default 24, max 30 days).
 - `cloud_search_events`: the cloud audit trail the platform ingests (max 90 days), by actor, source IP, target
   resource or event name, with counts by event, IP and actor.
+- `cloud_get_advisory_matches`: what one of the platform's threat-intel advisories matched in our tenant. It re-runs
+  the advisory's own match queries and lists the results: for cloud events, the DNS names, destinations, programs,
+  command lines, container images, resources, accounts, actors and IPs; for graph queries, the matched entities.
+  Other types come back as the platform's count plus the tool to use instead.
 - `web_search`, `web_fetch`: public context only (a CVE, a malicious domain in a detection, what a cloud API call
   means). See the query rule below.
 
@@ -94,6 +98,23 @@ source IPs and whether the platform marked them foreign, accounts touched, failu
 changes, access keys created, bucket policies, security groups opened, audit logging or threat detection disabled,
 console logins from new IPs). A console login through single sign-on often shows `mfa: false` because MFA happened at
 the identity provider: that alone is not a finding.
+
+**What did a threat-intel advisory match?** (an advisory id, or an alert-pipeline advisory post with a count above
+0) Call `cloud_get_advisory_matches` first. Report each query by what it looks for (its `about`) and what matched: name
+the DNS names, programs, images, resources and accounts, never just a count. Read it like this:
+- An advisory feed's cloud-events count is matched **events** in a rolling window (`window`, often 2 days), not
+  assets. Counts rise and fall as events enter and leave the window, so a rise alone isn't new exposure. Never call
+  those events assets.
+- A runtime-sensor hit names the program and container that made the DNS lookup or connection. A cluster DNS cache
+  resolving for another pod isn't the real caller: the other rows name the real program.
+- Advisory indicators often include shared services (tunnels, mail or upload domains). A match on one shows that host
+  was contacted, not that the campaign's operator was. Our app fetching a URL someone gave it (a webhook, OAuth client
+  metadata, a resume link) looks exactly like this. Say which it looks like and give the verdict a confidence word.
+- When the tool says the re-run and the platform's own count disagree, the platform's count is the reference and the
+  rows are leads. Rows from the platform's own audit log are people searching the platform for the indicators, not
+  the indicators in use.
+- Then follow the `use_instead` of any query the tool didn't list (`cloud_search_vulnerabilities` for the CVEs,
+  `cloud_search_issues` for threats).
 
 **Backlog and posture questions** ("how many criticals are open", "new threat detections this week"):
 `cloud_search_issues` with the filters; lead with the totals by severity, then the top items.

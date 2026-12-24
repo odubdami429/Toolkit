@@ -1,6 +1,6 @@
 """On-call paging domain contract (tool prefix ``page_``, env prefix ``PAGING``).
 
-Vendor-neutral specification of Jarvis's one paging action: ``page_security_oncall`` opens (or updates) one alert on
+Vendor-neutral specification of Jarvis's one paging action and its one paging read (who is on call, below): ``page_security_oncall`` opens (or updates) one alert on
 a dedicated service in the organisation's incident-management / on-call platform, whose escalation policy notifies
 the security on-call engineer. Jarvis calls it directly (it is not a specialist tool). It is an ACTION, gated by the
 server, not by the adapter: only Jarvis's authorized writers (``JARVIS_WRITERS``) may page, never a trigger bot; one
@@ -40,8 +40,34 @@ platform answered; ``outcome_unknown: true`` when it was never reached and the p
 ``not_implemented`` (the example skeleton). The server adds ``already_paged``, ``rate_limited``, ``disabled`` and
 ``unavailable`` from its own gate.
 
-Guardrails an implementation MUST enforce
------------------------------------------
+On-call lookup (optional, read-only)
+------------------------------------
+``get_security_oncall(when?)`` (``ONCALL_TOOL``; Jarvis calls it directly, like the page) answers who is on each level
+of the security on-call escalation policy, now or at ``when``. It uses a second, read-only credential, so an adapter
+that implements it adds two module functions:
+
+* ``oncall_reader_from_env(env) -> reader | None``: None unless ``PAGING_READ_URL`` (bare https origin of the
+  platform's REST API), ``PAGING_ONCALL_POLICY`` (the escalation policy id, ``POLICY_ID_SHAPE``; non-secret, in
+  org.env) and ``PAGING_READ_TOKEN`` (a read-only REST API key, secret key ``paging_read_token``) are all set. Never
+  raises.
+* ``oncall_lookup(reader, args) -> dict``: never raises. ``when``: optional ISO-8601 date or date-time (UTC unless it
+  has an offset) within ``ONCALL_MAX_RANGE_DAYS`` of now (``parse_when``); omitted means now.
+
+Envelope: ``ok`` with ``escalation_policy`` (name), ``escalation_policy_id``, ``as_of``, ``on_call [{level, name,
+email, schedule, shift_start, shift_end, permanent, deleted_user?}]`` (level 1 first; ``permanent`` when the level has
+no shift times; at most ``MAX_ONCALLS``), ``console_url``?, ``warning``? (a level points at a deleted user, so a page
+that escalates there reaches nobody) and ``message`` + ``next_step`` when nobody is on call; ``invalid_input`` (a bad
+or out-of-range ``when``); ``error`` (``http_status`` when the platform answered); ``not_implemented``. The server adds
+``unavailable`` when no reader is configured. Any verified requester may ask (it is a read); the server caps it per
+thread with the other direct reads.
+
+Read guardrails: one request shape only, a GET of the platform's on-call listing for the ONE configured policy (the
+policy id is fixed at startup, never taken from input), with the window from ``when``; the client refuses any other
+method or path, so even a read-write key can only read on-calls here. At most one retry, for a rate limit, a 5xx or a
+transport error. The key never appears in a result, message or log line.
+
+Guardrails an implementation MUST enforce (paging)
+--------------------------------------------------
 * One request shape only: a ``trigger`` event to the platform's fixed ingest path, carrying ``dedup_key``, the payload
   and the thread link. Never acknowledge, resolve or change anything else; no other endpoint. No redirects; proxy
   env ignored.
@@ -56,6 +82,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -101,6 +128,37 @@ TOOLS: list[dict] = [
 
 WRITE_TOOLS: list[dict] = []
 LIST_TOOLS: list[dict] = []
+
+# --- on-call lookup (read-only) --------------------------------------------------------------------------------------
+ONCALL_MAX_RANGE_DAYS = 90
+MAX_ONCALLS = 20
+#: An escalation policy id.
+POLICY_ID_SHAPE = re.compile(r"[A-Za-z0-9_-]{3,64}", re.ASCII)
+ONCALL_TOOL: dict = {
+    "name": "get_security_oncall",
+    "description": (
+        "Who is on call for security, from the on-call platform (read-only): each level of the security on-call "
+        "escalation policy with name, work email, schedule and shift start/end in UTC. Level 1 is who a page reaches "
+        "first. `when`: optional ISO 8601 date or date-time (UTC unless it has an offset) within "
+        f"{ONCALL_MAX_RANGE_DAYS} days, for \"who's on call next Friday\"; omit it for right now."),
+    "input_schema": {"type": "object", "properties": {
+        "when": {"type": "string", "description": "Optional ISO 8601 date or date-time; omit for now."}}},
+}
+
+
+def parse_when(raw: Any, now: datetime) -> tuple[datetime | None, str]:
+    """(the instant to look up, "") or (None, why). "" or None means now. No offset means UTC."""
+    text = str(raw or "").strip()
+    if not text:
+        return now, ""
+    try:
+        dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
+    except ValueError:
+        return None, "when must be an ISO 8601 date or date-time, e.g. 2026-12-20T09:00:00Z."
+    dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    if abs(dt - now) > timedelta(days=ONCALL_MAX_RANGE_DAYS):
+        return None, f"when must be within {ONCALL_MAX_RANGE_DAYS} days of now."
+    return dt.astimezone(timezone.utc), ""
 
 TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
 ALL_TOOL_NAMES = TOOL_NAMES

@@ -6,9 +6,11 @@ requester from the guard's binding, never from tool input.
 
 - `create_slack_channel`: one private investigation or incident channel named YYYY-MM-DD-<topic> (date from the server
   clock; no "ir-" prefix, since not every channel is incident response), with the live members of the security user
-  group (JARVIS_SECURITY_GROUP) invited (the JARVIS_SECURITY_GROUP_FALLBACK list if the group can't be read, refused
-  if the group is implausibly large or not configured), a kickoff post in the channel and an audit post in the audit
-  channel. The model picks only the topic and the reason, so text in an alert can't get anyone else invited.
+  group (JARVIS_SECURITY_GROUP) and of any extra invite groups (JARVIS_EXTRA_INVITE_GROUPS) invited, each person once
+  (the JARVIS_SECURITY_GROUP_FALLBACK list for a group that can't be read, refused if any group is implausibly large or
+  the security group is not configured), a kickoff post in the channel (the reason, an optional briefing summary of
+  the work so far and a link to the thread it was asked from) and an audit post in the audit channel. The model picks
+  only the topic, the reason and the summary, so text in an alert can't get anyone else invited.
   `name_taken` is refused, never auto-suffixed: it usually means this investigation already has a channel.
 - `join_slack_channel`: adds Jarvis to one public, unarchived channel the requester is a member of, so it can read a
   message linked there, and announces the join in the audit channel.
@@ -28,12 +30,14 @@ from typing import Any, Optional
 
 WRITE_CLIENT_METHODS = frozenset({
     "auth.test", "users.info", "usergroups.users.list", "conversations.info", "conversations.members",
-    "conversations.create", "conversations.invite", "conversations.join", "chat.postMessage",
+    "conversations.create", "conversations.invite", "conversations.join", "chat.postMessage", "chat.getPermalink",
 })
 
-MAX_GROUP = 15  # a group this big is the wrong group or a misconfiguration, not an IR team
+MAX_GROUP = 15  # per group: a group this big is the wrong group or a misconfiguration, not an IR team
 SLUG_MAX = 40  # YYYY-MM-DD- is 11 characters; Slack allows 80, shorter reads better
 MIN_REASON = 20
+MAX_SUMMARY = 2500  # the kickoff summary; Slack allows far more, but this is a briefing, not a transcript
+MAX_EXTRA_GROUPS = 3
 MAX_MEMBER_PAGES = 10
 
 _USER_ID = re.compile(r"[UW][A-Z0-9]{6,}")
@@ -51,6 +55,20 @@ def security_team() -> str:
 def security_group() -> str:
     """The Slack user group (S...) whose live members create_slack_channel invites (JARVIS_SECURITY_GROUP), or ""."""
     return os.environ.get("JARVIS_SECURITY_GROUP", "").strip()
+
+
+_GROUP_ID = re.compile(r"S[A-Z0-9]{6,}")
+
+
+def extra_invite_groups() -> list[str]:
+    """Further Slack user groups whose live members create_slack_channel also invites (JARVIS_EXTRA_INVITE_GROUPS), in
+    order, de-duplicated, at most MAX_EXTRA_GROUPS."""
+    out: list[str] = []
+    for g in os.environ.get("JARVIS_EXTRA_INVITE_GROUPS", "").split(","):
+        g = g.strip().upper()
+        if _GROUP_ID.fullmatch(g) and g not in out and g != security_group():
+            out.append(g)
+    return out[:MAX_EXTRA_GROUPS]
 
 
 def fallback_ids() -> list[str]:
@@ -152,13 +170,31 @@ def channel_name(topic: Any, now: Optional[datetime] = None) -> tuple[Optional[s
     return f"{day}-{slug}", ""
 
 
+def _summary(raw: Any) -> str:
+    """The kickoff summary: model-written Slack mrkdwn, escaped like the reason, blank-line runs collapsed, capped."""
+    lines = [ln.rstrip() for ln in str(raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if len(text) > MAX_SUMMARY:
+        text = text[:MAX_SUMMARY].rstrip() + " …"
+    return _esc(text)
+
+
+def _source_link(slack, chat: str, thread: str) -> str:
+    """Permalink to the thread the channel was asked for from; "" from a DM (nobody else can open it) or on error."""
+    if not chat or not thread or chat.startswith("D"):
+        return ""
+    r = slack.call("chat.getPermalink", channel=chat, message_ts=thread)
+    link = str(r.get("permalink") or "") if r.get("ok") else ""
+    return link if re.fullmatch(r"https://[a-z0-9-]+\.slack\.com/archives/[A-Z0-9]+/p\d+(\?[^\s<>|]*)?", link) else ""
+
+
 def _bot_user(slack) -> str:
     r = slack.call("auth.test")
     return str(r.get("user_id") or "") if r.get("ok") else ""
 
 
-def _invitees(slack, bot_user: str, group: str) -> tuple[Optional[list[str]], str, Optional[str], Optional[dict]]:
-    """(ids, source, fallback_reason, refusal). source is "group" or "fallback"."""
+def _group_members(slack, group: str, bot_user: str) -> tuple[Optional[list[str]], Optional[str], Optional[dict]]:
+    """(ids, why it couldn't be read, refusal) for one user group."""
     label = _group_label(group)
     r = slack.call("usergroups.users.list", usergroup=group, include_disabled="false")
     if r.get("ok") and isinstance(r.get("users"), list):
@@ -168,23 +204,41 @@ def _invitees(slack, bot_user: str, group: str) -> tuple[Optional[list[str]], st
             if _USER_ID.fullmatch(u) and u != bot_user and u not in ids:
                 ids.append(u)
         if len(ids) > MAX_GROUP:
-            return None, "group", None, _refused(
-                f"{label} has {len(ids)} members, more than the {MAX_GROUP} this tool invites. That looks "
+            return None, None, _refused(
+                f"{label} has {len(ids)} members, more than the {MAX_GROUP} this tool invites per group. That looks "
                 f"like the wrong group or a misconfigured one. Nothing was created. {_escalate()}.")
         if ids:
-            return ids, "group", None, None
-        why = f"{label} has no active members"
-    else:
-        code = str(r.get("error") or "no_response")
-        why = {"missing_scope": "Jarvis is missing the `usergroups:read` scope",
-               "no_such_subteam": f"user group {group} doesn't exist",
-               "subteam_not_found": f"user group {group} doesn't exist"}.get(code, f"the group lookup failed ({code})")
+            return ids, None, None
+        return [], f"{label} has no active members", None
+    code = str(r.get("error") or "no_response")
+    why = {"missing_scope": "Jarvis is missing the `usergroups:read` scope",
+           "no_such_subteam": f"user group {group} doesn't exist",
+           "subteam_not_found": f"user group {group} doesn't exist"}.get(code, f"the lookup of {label} failed ({code})")
+    return [], why, None
+
+
+def _invitees(slack, bot_user: str, group: str) -> tuple[Optional[list[str]], str, Optional[str], Optional[dict]]:
+    """(ids, source, fallback_reason, refusal) over the security group and the extra invite groups, each person once.
+    source is "group", or "fallback" when any group couldn't be read (its fallback list is then added)."""
+    ids: list[str] = []
+    reasons: list[str] = []
+    for g in [group] + extra_invite_groups():
+        members, why, refusal = _group_members(slack, g, bot_user)
+        if refusal:
+            return None, "group", None, refusal
+        if why:
+            reasons.append(why)
+        ids += [u for u in members or [] if u not in ids]
+    if not reasons:
+        return ids, "group", None, None
+    why = "; ".join(reasons)
     fallback = [u for u in fallback_ids() if u != bot_user]
-    if not fallback:
+    if not fallback and not ids:
         return None, "fallback", why, _refused(
-            f"Couldn't read {label} ({why}) and no fallback list is configured (JARVIS_SECURITY_GROUP_FALLBACK), so "
-            f"nobody could be invited. Nothing was created. {_escalate()}.")
-    return fallback, "fallback", why, None
+            f"Couldn't read the user groups ({why}) and no fallback list is configured "
+            f"(JARVIS_SECURITY_GROUP_FALLBACK), so nobody could be invited. Nothing was created. {_escalate()}.")
+    ids += [u for u in fallback if u not in ids]
+    return ids, "fallback", why, None
 
 
 def _name(slack, uid: str) -> str:
@@ -201,7 +255,7 @@ def _post(slack, channel: str, text: str) -> bool:
 # --- create_slack_channel ----------------------------------------------------------------------------------------------
 
 def create_slack_channel(slack, args: dict, *, requester: str, team_id: str, audit_channel: str,
-                      now: Optional[datetime] = None) -> dict:
+                         source_chat: str = "", source_thread: str = "", now: Optional[datetime] = None) -> dict:
     args = args or {}
     group = security_group()
     if not group:
@@ -214,6 +268,7 @@ def create_slack_channel(slack, args: dict, *, requester: str, team_id: str, aud
     if not reason:
         return _invalid(why)
     reason_safe = _esc(reason)
+    summary = _summary(args.get("summary"))
     bot_user = _bot_user(slack)
     ids, source, fallback_reason, refusal = _invitees(slack, bot_user, group)
     if refusal:
@@ -246,15 +301,19 @@ def create_slack_channel(slack, args: dict, *, requester: str, team_id: str, aud
     names = {u: _name(slack, u) for u in ids}
     miss = ("Not invited: " + ", ".join(f"{names[u]} ({INVITE_HINTS.get(e, e)})" for u, e in bad.items())
             + ". Add them by hand: channel name > Members > Add people.") if bad else ""
-    source_note = (f"Invited the fallback list because {fallback_reason}: check the members against {_group_label(group)}."
-                   if source == "fallback" else "")
+    groups_text = ", ".join(_group_label(g) for g in [group] + extra_invite_groups())
+    source_note = (f"Couldn't read every group ({fallback_reason}), so the fallback list was invited too: check the "
+                   f"members against {groups_text}." if source == "fallback" else "")
     by = f" at the request of <@{requester}>" if requester else ""
+    source_url = _source_link(slack, source_chat, source_thread)
+    from_thread = f" from <{source_url}|this thread>" if source_url else ""
 
-    kickoff = (f":mag: *Channel opened*{by}.\n> {reason_safe}\n"
-               f"Members: {' '.join(f'<@{u}>' for u in invited) or '_nobody, see below_'}"
+    kickoff = (f":mag: *Channel opened*{by}{from_thread}.\n*Why:* {reason_safe}\n"
+               + (f"\n{summary}\n\n" if summary else "")
+               + f"*Members:* {' '.join(f'<@{u}>' for u in invited) or '_nobody, see below_'}"
                + (f"\n:warning: {miss}" if miss else "") + (f"\n:information_source: {source_note}" if source_note else "")
                + "\n_Created by Jarvis. @-mention Jarvis here to pull in alerts, users or devices._")
-    audit = (f":lock: Jarvis created private channel *#{cname}* ({cid}){by}.\n> {reason_safe}\n"
+    audit = (f":lock: Jarvis created private channel *#{cname}* ({cid}){by}{from_thread}.\n> {reason_safe}\n"
              f"Invited: {', '.join(names[u] for u in invited) or 'nobody'}"
              + (f"\n:warning: {miss}" if miss else "") + (f"\n:information_source: {source_note}" if source_note else "")
              + "\n_Archive it from the channel settings when the work is done._")
@@ -267,7 +326,8 @@ def create_slack_channel(slack, args: dict, *, requester: str, team_id: str, aud
         "status": status, "created": True, "channel": cid, "channel_name": f"#{cname}", "channel_mention": mention,
         "invited": [names[u] for u in invited], "invite_source": source, "fallback_reason": fallback_reason,
         "not_invited": [{"name": names[u], "user_id": u, "slack_error": e} for u, e in bad.items()],
-        "reason": reason, "kickoff_posted": kickoff_posted, "audit_posted": audit_posted,
+        "reason": reason, "summary_posted": bool(summary and kickoff_posted), "source_link": source_url or None,
+        "kickoff_posted": kickoff_posted, "audit_posted": audit_posted,
         "message": (f"Created {mention} and invited {', '.join(names[u] for u in invited)}." if status == "ok"
                     else f"Created {mention}, but {miss}"),
         "next_step": ((f"Tell the analyst the channel is ready and link it as {mention}."
@@ -366,10 +426,10 @@ TOOLS = {
     "create_slack_channel": {
         "description": (
             "Creates ONE private Slack channel for an investigation or incident, named YYYY-MM-DD-<topic>, invites "
-            "the members of "
-            "the configured security user group, posts the reason in it and logs it in the audit channel. Only "
-            "authorized writers can ask; call it only when the analyst explicitly asks for a channel, at most once per "
-            "request. You choose only the topic and reason. On name_taken, ask whether to use the existing channel."),
+            "the members of the configured security user groups, posts the reason in it and logs it in the audit "
+            "channel. Only authorized writers can ask; call it only when the analyst explicitly asks for a channel, at "
+            "most once per request. You choose only the topic, reason and summary; the tool links the thread it was "
+            "asked from. On name_taken, ask whether to use the existing channel."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -379,6 +439,12 @@ TOOLS = {
                 "reason": {"type": "string", "description": (
                     "At least 20 characters: what the channel is for and which alert, ticket or thread it relates "
                     "to. Posted in the new channel and the audit channel. Start with what was asked.")},
+                "summary": {"type": "string", "description": (
+                    "Optional; give it whenever the thread has findings. A briefing for the people joining, posted "
+                    "only in the new channel: one line on what this is and its status, then 3-6 \"• \" bullets "
+                    "(scope, affected systems/users/hosts, what's known, what's been done) and a \"*Next:*\" line. "
+                    "Slack mrkdwn; names, not @-mentions or links. Facts from the thread and tool results only. "
+                    f"Up to {MAX_SUMMARY} characters.")},
             },
             "required": ["topic", "reason"],
         },

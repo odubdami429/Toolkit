@@ -344,3 +344,49 @@ def test_transform_hook_holds_the_stream_and_keeps_labels_bold():
     assert cb(response_text="*Verdict:* Escalate", session_id="s", platform="slack") == "**Verdict:** Escalate"
     assert cb(response_text="nothing to change") is None
     assert cb(response_text=None) is None
+
+
+def _with_registry(monkeypatch, toolsets: dict[str, str]):
+    """Stub Hermes's tools.registry so get_toolset_for_tool answers from `toolsets` (tool name -> toolset)."""
+    tools_mod = types.ModuleType("tools")
+    reg_mod = types.ModuleType("tools.registry")
+    reg_mod.registry = types.SimpleNamespace(get_toolset_for_tool=lambda name: toolsets.get(name))
+    tools_mod.registry = reg_mod
+    monkeypatch.setitem(sys.modules, "tools", tools_mod)
+    monkeypatch.setitem(sys.modules, "tools.registry", reg_mod)
+
+
+def test_each_jarvis_tools_entry_signs_its_own_tools(monkeypatch):
+    jg = _load_guard()
+    _with_registry(monkeypatch, {
+        "mcp__jarvis_edr__ask_edr_specialist": "mcp-jarvis_edr",
+        "mcp__jarvis_web__ask_web_research": "mcp-jarvis_web",
+        "mcp__jarvis_tools__enterprise_search": "mcp-jarvis_tools",
+        "mcp__jarvis_tools__get_security_oncall": "mcp-jarvis_tools",
+    })
+    assert jg._jarvis_tools_name("mcp__jarvis_edr__ask_edr_specialist") == "ask_edr_specialist"
+    assert jg._jarvis_tools_name("mcp__jarvis_web__ask_web_research") == "ask_web_research"
+    assert jg._jarvis_tools_name("mcp__jarvis_tools__enterprise_search") == "enterprise_search"
+    assert jg._jarvis_tools_name("mcp__jarvis_tools__get_security_oncall") == "get_security_oncall"
+
+
+def test_unlisted_or_foreign_tools_go_unsigned(monkeypatch):
+    jg = _load_guard()
+    _with_registry(monkeypatch, {
+        # a tool that isn't on its entry's list (the IdP specialist offered by the EDR entry)
+        "mcp__jarvis_edr__ask_idp_specialist": "mcp-jarvis_edr",
+        # a server jarvis_guard doesn't know, even with a jarvis-like name
+        "mcp__jarvis_evil__ask_edr_specialist": "mcp-jarvis_evil",
+        # a jarvis-tools name registered under some other toolset
+        "ask_edr_specialist": "web",
+        "slack_reply": "jarvis_guard",
+    })
+    for name in ("mcp__jarvis_edr__ask_idp_specialist", "mcp__jarvis_evil__ask_edr_specialist",
+                 "ask_edr_specialist", "slack_reply", "never_registered"):
+        assert jg._jarvis_tools_name(name) is None, name
+
+
+def test_no_registry_means_nothing_is_signed(monkeypatch):
+    jg = _load_guard()
+    monkeypatch.setitem(sys.modules, "tools", None)  # import fails
+    assert jg._jarvis_tools_name("mcp__jarvis_edr__ask_edr_specialist") is None

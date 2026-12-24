@@ -170,7 +170,7 @@ def test_scan_result_validation(client):
 # --- write -----------------------------------------------------------------------------------------------------------
 
 A = {"alert_id": "ABC-37157", "state": "archived", "note": NOTE}
-AUTO = {**A, "mode": "auto", "verdict": "false_positive", "confidence": 99}
+AUTO = {**A, "mode": "auto", "verdict": "false_positive", "confidence": 99, "pattern": "settled_asset"}
 
 
 @pytest.mark.parametrize("name", sorted(c.WRITE_TOOL_NAMES) + ["nope"])
@@ -220,7 +220,8 @@ ALLOWED = frozenset({"ABC-37157"})
 
 
 @pytest.mark.parametrize("args", [AUTO, {**AUTO, "confidence": 98}, {**AUTO, "confidence": "98.5"},
-                                  {**AUTO, "alert_id": "abc-37157"},
+                                  {**AUTO, "alert_id": "abc-37157"}, {**AUTO, "pattern": " Unrelated_Business "},
+                                  {**AUTO, "pattern": "already_reviewed"},
                                   {**AUTO, "alert_id": f"{CONSOLE}/domains/ABC-37157"}])
 def test_auto_check_accepts(args):
     assert c.auto_check("brand_update_alert", args, ALLOWED) == (["brand|archive|ABC-37157"], None)
@@ -235,6 +236,8 @@ def test_auto_check_accepts(args):
     ("brand_update_alert", {**AUTO, "alert_id": "https://evil.net/x/ABC-37157x"}),
     ("brand_update_alert", {k: v for k, v in AUTO.items() if k != "state"} | {"queue_state": "archived"}),
     ("brand_get_alert", AUTO), ("brand_update_alert", None),
+    ("brand_update_alert", {k: v for k, v in AUTO.items() if k != "pattern"}),
+    ("brand_update_alert", {**AUTO, "pattern": "looks_benign"}),
 ])
 def test_auto_check_refuses(name, args):
     keys, why = c.auto_check(name, args, ALLOWED)
@@ -245,6 +248,15 @@ def test_auto_payload_tools_requester():
     assert c.auto_payload("brand_update_alert", AUTO) == AUTO and c.auto_payload("x", None) == {}
     assert c.auto_requester("U00000000B1") == "U00000000B1 (alert bot, automatic)"
     assert [t["name"] for t in c.auto_tools()] == ["brand_update_alert"]
+    assert c.auto_tools()[0]["input_schema"]["properties"]["pattern"]["enum"] == list(c.AUTO_PATTERNS)
+    assert "pattern" not in c.WRITE_TOOLS[0]["input_schema"]["properties"]  # analyst writes don't take one
+
+
+def test_auto_archive_comment_names_the_pattern(writer):
+    v = exw.validate_update(AUTO, "U00000000B1 (alert bot, automatic)")
+    assert "99% confidence (automatic, Jarvis review, pattern settled_asset;" in exw.comment_text(v)
+    v = exw.validate_update({**A, "pattern": "settled_asset"}, REQ)  # analyst-requested: no pattern recorded
+    assert v["pattern"] == "" and "pattern" not in exw.comment_text(v)
     assert c.auto_tools()[0]["description"].startswith("AUTOMATIC ARCHIVE ONLY")
 
 

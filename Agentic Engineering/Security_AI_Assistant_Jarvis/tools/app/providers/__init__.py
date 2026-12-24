@@ -34,6 +34,10 @@ Automatic actions on alert-bot posts (optional, in the write module):
     auto_check(name, args, allowed) -> (keys | None, reason | None)
                                             keys: one dedupe key per alert acted on, e.g. ["edr|close|123"]
     auto_requester(actor) -> str            the requester string passed to run_write_tool for automatic actions
+    auto_payload(name, args) -> dict        optional: the arguments actually sent (default: args unchanged)
+    AUTO_HELD_PATTERNS: frozenset[str]      optional: named patterns that lean on other specialists' context. The
+                                            server refuses an automatic action whose `pattern` is one of these unless
+                                            Jarvis called back with release_held_close (see the EDR contract).
 """
 
 from __future__ import annotations
@@ -65,6 +69,8 @@ DOMAINS: dict[str, Domain] = {d.key: d for d in (
     Domain("enterprise_search", "ENTERPRISE_SEARCH", "Enterprise search", "enterprise_", {"example": ("providers.enterprise_search.example", None)}),
     Domain("cloud_security", "CLOUD_SECURITY", "Cloud security", "cloud_", {"example": ("providers.cloud_security.example", None)}),
     Domain("source_code", "SOURCE_CODE", "Source code", "code_", {"example": ("providers.source_code.example", None)}),
+    Domain("siem", "SIEM", "SIEM", "siem_", {"example": ("providers.siem.example", None)}),
+    Domain("mdm", "MDM", "Device management", "mdm_", {"example": ("providers.mdm.example", None)}),
     Domain("paging", "PAGING", "On-call paging", "page_", {"example": ("providers.paging.example", None)}),
 )}
 

@@ -62,6 +62,12 @@ ALERT_BOT_NAME = _env("JARVIS_ALERT_BOT_NAME", "alert bot")
 #: The generative-AI tools the organisation sanctions (names and their web domains), granted through the
 #: SANCTIONED_AI_GROUPS identity-provider groups. Used by the insider-risk prompt.
 SANCTIONED_AI_TOOLS = _env("SANCTIONED_AI_TOOLS", "none configured")
+#: Which data sources may go to which sanctioned AI tool (a tool whose vendor is a subprocessor may receive customer
+#: data; others only internal collaboration content). Used by the insider-risk prompt's sanctioned_ai pattern.
+SANCTIONED_AI_DATA_POLICY = _env("SANCTIONED_AI_DATA_POLICY") or (
+    "every sanctioned AI tool: internal collaboration sources only (ticketing, wiki, chat, documents, corporate "
+    "email, a trusted company domain); customer-data systems (CRM, support desk, call recording, contracts) are not "
+    "sanctioned sources for any AI tool")
 
 # --- Prompt rendering --------------------------------------------------------------------------------------------
 
@@ -77,6 +83,7 @@ def placeholders() -> dict[str, str]:
         "ORG_SECURITY_TEAM": ORG_SECURITY_TEAM,
         "ALERT_BOT_NAME": ALERT_BOT_NAME,
         "SANCTIONED_AI_TOOLS": SANCTIONED_AI_TOOLS,
+        "SANCTIONED_AI_DATA_POLICY": SANCTIONED_AI_DATA_POLICY,
     }
 
 

@@ -116,8 +116,9 @@ def validate_update(args: dict, requester: str) -> dict:
             raise ex.refused(f"Refusing to archive automatically on verdict '{verdict[:40]}'. Only a false-positive "
                              "verdict may be archived on your own determination.",
                              "Recommend the disposition instead. Nothing was written.")
+    pattern = re.sub(r"[^a-z_]", "", str(args.get("pattern") or "").strip().lower())[:40] if mode == "auto" else ""
     return {"alert_id": aid, "state": state, "note": note, "mode": mode, "confidence": confidence,
-            "requester": requester.strip()[:200]}
+            "pattern": pattern, "requester": requester.strip()[:200]}
 
 
 def comment_text(v: dict) -> str:
@@ -128,7 +129,9 @@ def comment_text(v: dict) -> str:
     elif v["mode"] == "analyst_requested":
         head = f"{STAMP} archived - close requested by {who} via Slack."
     elif v["confidence"] is not None:
-        head = f"{STAMP} archived - false positive, {v['confidence']}% confidence (automatic, Jarvis review; {who})."
+        named = f", pattern {v['pattern']}" if v.get("pattern") else ""
+        head = (f"{STAMP} archived - false positive, {v['confidence']}% confidence (automatic, Jarvis review{named}; "
+                f"{who}).")
     else:
         head = f"{STAMP} archived - false positive, Jarvis determination (automatic; {who})."
     return f"{head} {v['note']}"[:contract.MAX_COMMENT]

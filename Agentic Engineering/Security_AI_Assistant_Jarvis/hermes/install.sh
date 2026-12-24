@@ -52,6 +52,8 @@ values = {
     "JARVIS_SECURITY_GROUP": org.get("JARVIS_SECURITY_GROUP", ""),
     "JARVIS_AUDIT_CHANNEL": hermes.get("JARVIS_AUDIT_CHANNEL", ""),
     "JARVIS_BOT_CHANNELS": ", ".join(csv(hermes.get("JARVIS_BOT_CHANNELS", ""))),
+    # Optional: the short egress list for the alert-triage rule (the specialists carry the full one).
+    "ORG_EGRESS_SUMMARY": org.get("ORG_EGRESS_SUMMARY", "") or "none listed in org.env",
 }
 text = open(sys.argv[1], encoding="utf-8").read()
 names = set(re.findall(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}", text))

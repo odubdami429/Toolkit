@@ -157,7 +157,7 @@ def test_search_events_validation(client):
 # --- write -----------------------------------------------------------------------------------------------------------
 
 CL = {"session_id": SID, "disposition": "benign_true_positive", "note": NOTE}
-AUTO = {**CL, "mode": "auto", "confidence": 99}
+AUTO = {**CL, "mode": "auto", "confidence": 99, "pattern": "sanctioned_ai"}
 
 
 @pytest.mark.parametrize("name", sorted(c.WRITE_TOOL_NAMES) + ["nope"])
@@ -216,7 +216,8 @@ def test_close_rejects(writer, patch, status):
 ALLOWED = frozenset({SID})
 
 
-@pytest.mark.parametrize("args", [AUTO, {**AUTO, "disposition": "false_positive"}, {**AUTO, "confidence": 98},
+@pytest.mark.parametrize("args", [AUTO, {**AUTO, "disposition": "false_positive", "pattern": "misfire"},
+                                  {**AUTO, "confidence": 98}, {**AUTO, "pattern": " Sanctioned_AI "},
                                   {**AUTO, "session_id": f"{CONSOLE}/app/#/alerts/review-alerts/{SID}"}])
 def test_auto_check_accepts(args):
     assert c.auto_check("irm_close_alert", args, ALLOWED) == ([f"irm|close|{SID}"], None)
@@ -229,6 +230,9 @@ def test_auto_check_accepts(args):
     ("irm_close_alert", {**AUTO, "disposition": "true_positive"}), ("irm_close_alert", {**AUTO, "disposition": "fp"}),
     ("irm_close_alert", {**AUTO, "session_id": SID2}), ("irm_close_alert", {**AUTO, "session_id": ""}),
     ("irm_close_alert", {**AUTO, "session_id": f"{SID},{SID}"}), ("irm_get_alert", AUTO), ("irm_close_alert", None),
+    ("irm_close_alert", {k: v for k, v in AUTO.items() if k != "pattern"}),
+    ("irm_close_alert", {**AUTO, "pattern": "misfire"}),  # the other disposition's pattern
+    ("irm_close_alert", {**AUTO, "disposition": "false_positive"}),  # sanctioned_ai is benign_true_positive's
 ])
 def test_auto_check_refuses(name, args):
     keys, why = c.auto_check(name, args, ALLOWED)
@@ -239,6 +243,8 @@ def test_auto_payload_tools_requester():
     assert c.auto_payload("irm_close_alert", AUTO) == AUTO
     assert c.auto_requester("U00000000B1") == "U00000000B1 (alert bot, automatic)"
     assert c.auto_tools()[0]["description"].startswith("AUTOMATIC CLOSE ONLY")
+    assert c.auto_tools()[0]["input_schema"]["properties"]["pattern"]["enum"] == ["misfire", "sanctioned_ai"]
+    assert c.AUTO_PATTERNS == {"benign_true_positive": "sanctioned_ai", "false_positive": "misfire"}
 
 
 def test_make_auto_id_pattern():

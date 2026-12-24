@@ -70,10 +70,11 @@ CREATED = {"ok": True, "channel": {"id": "C0NEWCHAN01", "name": "2026-11-17-jane
 REASON = "Coordinate response to the EDR plist alert on LAPTOP-0042 <!channel>"
 
 
-def create(responses, **args):
+def create(responses, source_chat="", source_thread="", **args):
     s, fake = client(responses)
     a = {"topic": "jane.doe plist alert", "reason": REASON, **args}
-    return sw.create_slack_channel(s, a, requester=REQ, team_id=TEAM, audit_channel=AUDIT, now=NOW), fake
+    return sw.create_slack_channel(s, a, requester=REQ, team_id=TEAM, audit_channel=AUDIT, now=NOW,
+                                   source_chat=source_chat, source_thread=source_thread), fake
 
 
 # --- client ---------------------------------------------------------------------------------------------------------
@@ -304,3 +305,77 @@ def test_resolve_not_in_channel_points_at_the_join():
                                 current_chat="C0ELSEWHERE")
     assert out["slack_error"] == "not_in_channel" and out["channel"] == "C0PUBLIC001"
     assert "join_slack_channel" in out["next_step"]
+
+
+# --- kickoff summary, source thread link, extra invite groups ---------------------------------------------------------
+
+PERMALINK = "https://acme.slack.com/archives/C0ALERTS01/p1797448164173139"
+OK_GROUP = {"usergroups.users.list": {"ok": True, "users": GROUP}, "conversations.create": CREATED,
+            "conversations.invite": {"ok": True}}
+
+
+def test_create_posts_the_summary_only_in_the_new_channel():
+    summary = "*Advisory 2026-244*: Affected\n\n\n\n• 3 hosts <!here>\n*Next:* patch"
+    out, fake = create({**OK_GROUP, "chat.getPermalink": {"ok": True, "permalink": PERMALINK}},
+                       source_chat="C0ALERTS01", source_thread="1797448164.173139", summary=summary)
+    (_, kickoff), (_, audit) = posts(fake)
+    assert "*Advisory 2026-244*: Affected\n\n• 3 hosts &lt;!here&gt;" in kickoff  # escaped, blank runs collapsed
+    assert "3 hosts" not in audit and out["summary_posted"] is True
+    # Both posts link the thread the channel was asked from.
+    assert f"<{PERMALINK}|this thread>" in kickoff and f"<{PERMALINK}|this thread>" in audit
+    assert out["source_link"] == PERMALINK
+    assert dict(fake.calls)["chat.getPermalink"] == {"channel": "C0ALERTS01", "message_ts": "1797448164.173139"}
+
+
+def test_create_summary_is_capped_and_optional():
+    out, fake = create(OK_GROUP, summary="x" * 5000)
+    kickoff = posts(fake)[0][1]
+    assert "x" * sw.MAX_SUMMARY + " …" in kickoff and "x" * (sw.MAX_SUMMARY + 1) not in kickoff
+    out, fake = create(OK_GROUP)
+    assert out["summary_posted"] is False and out["source_link"] is None
+    assert "chat.getPermalink" not in methods(fake)  # no thread to link
+
+
+@pytest.mark.parametrize("chat,link", [("D0DIRECT01", PERMALINK),  # a DM: nobody else can open it
+                                       ("C0ALERTS01", "https://evil.example/archives/C1/p1"),  # not a Slack link
+                                       ("C0ALERTS01", None)])
+def test_create_source_link_only_when_safe(chat, link):
+    resp = {"ok": True, "permalink": link} if link else {"ok": False, "error": "message_not_found"}
+    out, fake = create({**OK_GROUP, "chat.getPermalink": resp}, source_chat=chat, source_thread="1797448164.173139")
+    assert out["source_link"] is None and "this thread" not in posts(fake)[0][1]
+
+
+def test_create_invites_extra_groups_each_person_once(monkeypatch):
+    monkeypatch.setenv("JARVIS_EXTRA_INVITE_GROUPS", "S00000000G2, s00000000g1, bad, S00000000G2")
+    assert sw.extra_invite_groups() == ["S00000000G2"]  # de-duplicated, never the security group again
+    members = {GROUP_ID: GROUP, "S00000000G2": ["U00000000B7", "U00000000A1"]}
+    out, fake = create({"usergroups.users.list": lambda p: {"ok": True, "users": members[p["usergroup"]]},
+                        "conversations.create": CREATED, "conversations.invite": {"ok": True}})
+    assert out["status"] == "ok" and out["invite_source"] == "group"
+    assert dict(fake.calls)["conversations.invite"]["users"] == "U00000000A2,U00000000A1,U00000000A3,U00000000B7"
+
+
+def test_create_extra_group_unreadable_adds_the_fallback(monkeypatch):
+    monkeypatch.setenv("JARVIS_EXTRA_INVITE_GROUPS", "S00000000G2")
+
+    def groups(p):
+        return {"ok": True, "users": GROUP} if p["usergroup"] == GROUP_ID else {"ok": False, "error": "no_such_subteam"}
+
+    out, fake = create({"usergroups.users.list": groups, "conversations.create": CREATED,
+                        "conversations.invite": {"ok": True}})
+    assert out["invite_source"] == "fallback" and "S00000000G2" in out["fallback_reason"]
+    assert dict(fake.calls)["conversations.invite"]["users"] == "U00000000A2,U00000000A1,U00000000A3"
+
+
+def test_create_refuses_when_an_extra_group_is_huge(monkeypatch):
+    monkeypatch.setenv("JARVIS_EXTRA_INVITE_GROUPS", "S00000000G2")
+    huge = [f"U0000000{i:04d}" for i in range(sw.MAX_GROUP + 1)]
+    out, fake = create({"usergroups.users.list": lambda p: {"ok": True, "users": GROUP if p["usergroup"] == GROUP_ID
+                                                                         else huge}})
+    assert out["status"] == "refused" and "conversations.create" not in methods(fake)
+
+
+def test_summary_parameter_is_offered():
+    props = sw.TOOLS["create_slack_channel"]["parameters"]["properties"]
+    assert "summary" in props and props["summary"]["type"] == "string"
+    assert sw.TOOLS["create_slack_channel"]["parameters"]["required"] == ["topic", "reason"]

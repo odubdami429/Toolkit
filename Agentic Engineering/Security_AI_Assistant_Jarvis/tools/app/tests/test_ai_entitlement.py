@@ -100,3 +100,47 @@ def test_no_sanctioned_groups_configured_is_unknown(monkeypatch):
     monkeypatch.setattr(ae, "SANCTIONED_GROUPS", ())
     out, calls = _run({"groups": ["ai-assistant-users"]})
     assert out["result"] == "unknown" and "SANCTIONED_AI_GROUPS" in out["reason"] and not calls
+
+
+# --- app-assignment entitlement (SANCTIONED_AI_APPS) -----------------------------------------------------------------
+
+def _idp_with_apps(groups=(), apps=None, apps_status="ok", truncated=False):
+    def user_groups(client, email):
+        return {"status": "ok", "email": email, "user_status": "ACTIVE", "groups": list(groups), "truncated": False}
+
+    def user_apps(client, email):
+        return {"status": apps_status, "email": email, "user_status": "ACTIVE", "apps": apps or [],
+                "truncated": truncated, **({"message": "boom"} if apps_status != "ok" else {})}
+
+    return SimpleNamespace(user_groups=user_groups, user_apps=user_apps)
+
+
+def test_parse_apps():
+    assert ae._parse_apps("0oa1=Example Assistant, 0oa2 ,=nolabel,") == {"0oa1": "Example Assistant", "0oa2": "0oa2"}
+    assert ae._parse_apps("") == {}
+
+
+def test_member_by_app_assignment_names_the_tool(monkeypatch):
+    monkeypatch.setattr(ae, "SANCTIONED_APPS", {"0oaAPP1": "Example Assistant"})
+    idp = _idp_with_apps(apps=[{"id": "0oaOTHER", "label": "Payroll"}, {"id": "0oaAPP1", "label": "Example AI"}])
+    out = ae.run_tool(idp, FakeClient(), "irm_check_ai_entitlement", {"email": EMAIL})
+    assert out["result"] == "member" and out["matched_apps"] == ["Example Assistant"] and out["matched_groups"] == []
+    assert "Payroll" not in json.dumps(out)  # only the sanctioned app comes back
+
+
+def test_app_check_gaps_are_unknown_never_not_member(monkeypatch):
+    monkeypatch.setattr(ae, "SANCTIONED_APPS", {"0oaAPP1": "Example Assistant"})
+    for idp in (_idp_with_apps(apps_status="error"), _idp_with_apps(truncated=True),
+                SimpleNamespace(user_groups=_idp_with_apps().user_groups)):  # adapter without user_apps
+        out = ae.run_tool(idp, FakeClient(), "irm_check_ai_entitlement", {"email": EMAIL})
+        assert out["result"] == "unknown", out
+    out = ae.run_tool(_idp_with_apps(apps=[{"id": "0oaNOPE"}]), FakeClient(), "irm_check_ai_entitlement",
+                      {"email": EMAIL})
+    assert out["result"] == "not_member"
+
+
+def test_group_match_wins_without_an_app_lookup_answer(monkeypatch):
+    monkeypatch.setattr(ae, "SANCTIONED_APPS", {"0oaAPP1": "Example Assistant"})
+    out = ae.run_tool(_idp_with_apps(groups=["ai-platform-users"], apps_status="error"), FakeClient(),
+                      "irm_check_ai_entitlement", {"email": EMAIL})
+    assert out["result"] == "member" and out["matched_groups"] == ["ai-platform-users"]

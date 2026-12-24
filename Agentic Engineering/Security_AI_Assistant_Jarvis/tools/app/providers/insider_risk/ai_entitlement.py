@@ -1,5 +1,5 @@
-"""AI-tool entitlement check for the insider risk specialist: is an actor in one of the identity provider groups that
-grant a sanctioned AI tool (the tools named in SANCTIONED_AI_TOOLS)?
+"""AI-tool entitlement check for the insider risk specialist: is an actor in one of the identity provider groups, or
+assigned one of the identity provider apps, that grant a sanctioned AI tool (the tools named in SANCTIONED_AI_TOOLS)?
 
 Vendor-neutral: it works through the configured IdP adapter's ``user_groups(client, email)`` (see
 ``providers/__init__.py``), which resolves the user by exact email and returns their status and group names:
@@ -8,15 +8,19 @@ Vendor-neutral: it works through the configured IdP adapter's ``user_groups(clie
      "groups": [group names], "truncated": bool, "message": optional str}
 
 This module matches those names exactly against the sanctioned groups from the SANCTIONED_AI_GROUPS environment
-variable (comma-separated); when it is empty every check is `unknown`. There is no model in the middle, so there is no
+variable (comma-separated). Some tools are granted by an app (SSO) assignment instead, through groups that keep
+changing: SANCTIONED_AI_APPS lists those apps as ``<app instance id>=<label>`` (comma-separated), and the check also
+reads the adapter's optional ``user_apps(client, email)`` (same resolution, ``"apps": [{"id", "label"}]``) and matches
+the ids exactly. When neither is configured every check is `unknown`. There is no model in the middle, so there is no
 reply to misread or inject into, and only the account status and the matched sanctioned groups come back (none of the
 user's other groups, apps or factors).
 
 `result` is one of:
-- `member`: the user resolved to exactly one account, it is ACTIVE, and at least one sanctioned group matched.
-- `not_member`: the user resolved, is ACTIVE, and none of their groups is a sanctioned one.
-- `unknown`: anything else (no such user, several users, not ACTIVE, group list truncated, IdP error, no sanctioned
-  groups configured). Unknown is never treated as member.
+- `member`: the user resolved to exactly one account, it is ACTIVE, and at least one sanctioned group or app matched
+  (`matched_groups`, `matched_apps`: the labels, so the specialist can tell WHICH tool the actor is entitled to).
+- `not_member`: the user resolved, is ACTIVE, and none of their groups or apps is a sanctioned one.
+- `unknown`: anything else (no such user, several users, not ACTIVE, a list truncated before a match, IdP error, an
+  app check that couldn't run, nothing sanctioned configured). Unknown is never treated as member.
 
 Interface: ``TOOLS``, ``TOOL_NAMES``, ``run_tool(idp_module, idp_client, name, args)``.
 
@@ -37,9 +41,25 @@ log = logging.getLogger(__name__)
 
 # Sanctioned AI-tool group names in the identity provider, matched exactly (case-sensitive). Fixed at startup.
 SANCTIONED_GROUPS = org._csv(org._env("SANCTIONED_AI_GROUPS"))
+
+
+def _parse_apps(raw: str) -> dict[str, str]:
+    """``id=Label,id2`` -> {id: label}; an entry without a label is labelled with its id."""
+    out: dict[str, str] = {}
+    for item in org._csv(raw):
+        app_id, _, label = item.partition("=")
+        if app_id.strip():
+            out[app_id.strip()] = label.strip() or app_id.strip()
+    return out
+
+
+# Sanctioned AI-tool app (SSO) assignments in the identity provider: {app instance id: label}. Fixed at startup.
+SANCTIONED_APPS = _parse_apps(org._env("SANCTIONED_AI_APPS"))
 ORG_DOMAIN = "@" + org.ORG_EMAIL_DOMAIN
 ACTIVE_STATUSES = ("ACTIVE",)
 _GROUPS_TEXT = ", ".join(SANCTIONED_GROUPS) if SANCTIONED_GROUPS else "none configured on this host"
+_APPS_TEXT = (" or an assignment to the sanctioned AI-tool apps (" + ", ".join(SANCTIONED_APPS.values()) + ")"
+              if SANCTIONED_APPS else "")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,6}", re.ASCII)
 
 TOOL = {
@@ -47,9 +67,11 @@ TOOL = {
     "description": (
         f"Read-only identity provider check: is this {org.ORG_NAME} user entitled to a sanctioned AI tool? "
         f"Sanctioned AI tools here: {org.SANCTIONED_AI_TOOLS}. Resolves the user by exact email and checks membership "
-        f"in the sanctioned AI-tool groups ({_GROUPS_TEXT}). Returns `result` member, not_member or unknown, the "
-        "account status and the matched group names. Use it once per actor, only for a destination that is one of "
-        "the sanctioned AI tools or a question about AI-tool entitlement. Unknown is never member."),
+        f"in the sanctioned AI-tool groups ({_GROUPS_TEXT}){_APPS_TEXT}. Returns `result` member, not_member or "
+        "unknown, the account status and the matched group names and app labels, which say WHICH tool the actor is "
+        "entitled to: an entitlement to one AI tool doesn't sanction data sent to another. Use it once per actor, only "
+        "for a destination that is one of the sanctioned AI tools or a question about AI-tool entitlement. Unknown is "
+        "never member."),
     "input_schema": {
         "type": "object",
         "properties": {"email": {"type": "string", "description": f"The actor's {ORG_DOMAIN} email."}},
@@ -62,7 +84,8 @@ TOOL_NAMES = frozenset({TOOL["name"]})
 
 def _unknown(email: str, reason: str, *, status: str = "ok", account_status: Any = None) -> dict:
     return {"status": status, "email": email, "result": "unknown", "account_status": account_status,
-            "matched_groups": [], "reason": reason, "sanctioned_groups": list(SANCTIONED_GROUPS)}
+            "matched_groups": [], "matched_apps": [], "reason": reason,
+            "sanctioned_groups": list(SANCTIONED_GROUPS), "sanctioned_apps": list(SANCTIONED_APPS.values())}
 
 
 def _email(args: Any) -> str:
@@ -74,9 +97,10 @@ def _check(idp: ModuleType, client: Any, args: Any) -> dict:
     email = _email(args)
     if not (_EMAIL_RE.fullmatch(email) and email.endswith(ORG_DOMAIN)):
         return _unknown(email, f"`email` must be the actor's {ORG_DOMAIN} address.", status="error")
-    if not SANCTIONED_GROUPS:
-        return _unknown(email, "No sanctioned AI-tool groups are configured on this host "
-                               "(SANCTIONED_AI_GROUPS is empty), so entitlement cannot be determined.")
+    if not SANCTIONED_GROUPS and not SANCTIONED_APPS:
+        return _unknown(email, "No sanctioned AI-tool groups or apps are configured on this host "
+                               "(SANCTIONED_AI_GROUPS and SANCTIONED_AI_APPS are empty), so entitlement cannot be "
+                               "determined.")
     r = idp.user_groups(client, email)
     r = r if isinstance(r, dict) else {"status": "error", "message": "unexpected identity provider answer"}
     kind, msg = r.get("status"), str(r.get("message") or "").strip()
@@ -93,15 +117,37 @@ def _check(idp: ModuleType, client: Any, args: Any) -> dict:
     groups = [str(g) for g in (r.get("groups") or []) if g is not None]
     names = set(groups)
     matched = [g for g in SANCTIONED_GROUPS if g in names]
-    if matched:
-        return {"status": "ok", "email": email, "result": "member", "account_status": status,
-                "matched_groups": matched, "reason": "Member of a sanctioned AI-tool group.",
-                "sanctioned_groups": list(SANCTIONED_GROUPS)}
+    matched_apps, apps_gap = _matched_apps(idp, client, email)
+    base = {"status": "ok", "email": email, "account_status": status, "matched_groups": matched,
+            "matched_apps": matched_apps, "sanctioned_groups": list(SANCTIONED_GROUPS),
+            "sanctioned_apps": list(SANCTIONED_APPS.values())}
+    if matched or matched_apps:
+        why = "Member of a sanctioned AI-tool group." if matched else "Assigned a sanctioned AI-tool app."
+        return {**base, "result": "member", "reason": why}
     if r.get("truncated"):
         return _unknown(email, f"The user has {len(groups)}+ groups and the list was cut off before a match.",
                         account_status=status)
-    return {"status": "ok", "email": email, "result": "not_member", "account_status": status, "matched_groups": [],
-            "reason": "Not in any sanctioned AI-tool group.", "sanctioned_groups": list(SANCTIONED_GROUPS)}
+    if apps_gap:
+        return _unknown(email, apps_gap, account_status=status)
+    return {**base, "result": "not_member", "reason": "Not in any sanctioned AI-tool group or app."}
+
+
+def _matched_apps(idp: ModuleType, client: Any, email: str) -> tuple[list[str], str]:
+    """(labels of the sanctioned apps the user is assigned, why the app check couldn't answer or "")."""
+    if not SANCTIONED_APPS:
+        return [], ""
+    if not hasattr(idp, "user_apps"):
+        return [], ("Sanctioned AI-tool apps are configured but the identity provider adapter has no app lookup "
+                    "(user_apps), so app entitlement cannot be determined.")
+    r = idp.user_apps(client, email)
+    r = r if isinstance(r, dict) else {"status": "error"}
+    if r.get("status") != "ok":
+        return [], f"Identity provider app lookup failed: {str(r.get('message') or 'unknown error')[:200]}"
+    ids = {str(a.get("id")) for a in (r.get("apps") or []) if isinstance(a, dict) and a.get("id")}
+    matched = [label for app_id, label in SANCTIONED_APPS.items() if app_id in ids]
+    if not matched and r.get("truncated"):
+        return [], "The user's app list was cut off before a match."
+    return matched, ""
 
 
 def _scrub(result: dict, client: Any) -> dict:

@@ -320,6 +320,18 @@ def run_tool(client: ExampleClient | None, name: str, args: Any, **ctx: Any) -> 
     return result
 
 
+def user_apps(client: ExampleClient | None, email: str) -> dict:
+    """Resolve ONE user by exact login/email and list their assigned app instances (see the contract). Never raises.
+    The example validates the email and returns status error / "not implemented"."""
+    e = str(email or "").strip().strip("<>").removeprefix("mailto:").lower()
+    out = {"status": "error", "email": e, "user_status": None, "apps": [], "truncated": False}
+    if not is_email(e):
+        return {**out, "message": "`email` must be an exact email address."}
+    # TODO: call your vendor API: resolve the user exactly as user_groups does, then list their app assignments
+    # (instance id and label) up to a cap.
+    return {**out, "message": "not implemented"}
+
+
 def user_groups(client: ExampleClient | None, email: str) -> dict:
     """Resolve ONE user by exact login/email and list their group names (see the contract). Never raises. The
     example validates the email and returns status error / "not implemented"."""

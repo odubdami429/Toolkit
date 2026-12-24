@@ -97,3 +97,55 @@ def test_unconfigured_unknown_and_garbage():
         r = page(args)
         assert isinstance(r.get("status"), str) and r["status"] != "ok"
         json.dumps(r)
+
+
+# --- on-call lookup ---------------------------------------------------------------------------------------------------
+
+from datetime import datetime, timezone  # noqa: E402
+
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+READ_ENV = {"PAGING_READ_URL": "https://api.paging.example.test", "PAGING_ONCALL_POLICY": "PSECPOL1",
+            "PAGING_READ_TOKEN": "test-readonly-key-000000001"}
+
+
+def reader():
+    r = ex.oncall_reader_from_env(READ_ENV)
+    r.now = lambda: NOW
+    return r
+
+
+def test_oncall_tool_is_a_direct_read():
+    t = contract.ONCALL_TOOL
+    assert t["name"] == "get_security_oncall" and set(t["input_schema"]["properties"]) == {"when"}
+    assert "read-only" in t["description"] and not [w for w in BANNED if w in json.dumps(t).lower()]
+    assert t["name"] not in contract.TOOL_NAMES  # not a page_ tool: the server registers it on its own
+
+
+def test_oncall_reader_needs_all_three_settings():
+    assert ex.oncall_reader_from_env({}) is None
+    for k in READ_ENV:
+        assert ex.oncall_reader_from_env({**READ_ENV, k: ""}) is None, k
+    assert ex.oncall_reader_from_env({**READ_ENV, "PAGING_READ_URL": "http://x.example.test"}) is None
+    assert ex.oncall_reader_from_env({**READ_ENV, "PAGING_ONCALL_POLICY": "bad policy"}) is None
+    assert ex.oncall_reader_from_env({**READ_ENV, "PAGING_READ_TOKEN": "short"}) is None
+    r = ex.oncall_reader_from_env(READ_ENV)
+    assert r is not None and READ_ENV["PAGING_READ_TOKEN"] not in repr(r)
+
+
+def test_parse_when():
+    assert contract.parse_when("", NOW) == (NOW, "")
+    assert contract.parse_when(None, NOW) == (NOW, "")
+    assert contract.parse_when("2026-12-25", NOW)[0] == datetime(2026, 12, 25, tzinfo=timezone.utc)
+    assert contract.parse_when("2026-12-25T09:00:00-05:00", NOW)[0] == datetime(2026, 12, 25, 14, tzinfo=timezone.utc)
+    for bad in ("next friday", "2027-06-01", "2026-01-01T00:00:00Z"):
+        dt, why = contract.parse_when(bad, NOW)
+        assert dt is None and why, bad
+
+
+def test_oncall_lookup_validates_then_stubs():
+    r = ex.oncall_lookup(reader(), {"when": "2026-12-26T08:00:00Z"})
+    assert r["status"] == "not_implemented" and r["validated"] == {"policy": "PSECPOL1",
+                                                                   "as_of": "2026-12-26T08:00:00Z"}
+    assert ex.oncall_lookup(reader(), {"when": "soon"})["status"] == "invalid_input"
+    assert ex.oncall_lookup(reader(), "garbage")["status"] == "not_implemented"
+    assert ex.oncall_lookup(None, {})["status"] == "error"

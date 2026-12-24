@@ -381,23 +381,42 @@ def test_contain_passes_confirm_server_through():
 ALLOWED = frozenset({"ABCDE12345", "2614239137407374345"})
 
 
+P = {"confidence": 99, "pattern": "test_file"}  # a named pattern at >= 98%
+
+
 @pytest.mark.parametrize("name,args,keys", [
-    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "note": NOTE},
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "note": NOTE, **P},
      ["edr|close|ABCDE12345"]),
     ("edr_close_alert", {"alert_ids": ["ABCDE12345", "2614239137407374345", "ABCDE12345"],
-                         "verdict": "False_Positive", "note": NOTE},
+                         "verdict": "False_Positive", "note": NOTE, "confidence": "98", "pattern": " PUP "},
      ["edr|close|ABCDE12345", "edr|close|2614239137407374345"]),
-    ("edr_close_alert", {"alert_ids": "ABCDE12345", "verdict": " false_positive "}, ["edr|close|ABCDE12345"]),
-    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "true_positive"}, None),
-    ("edr_close_alert", {"alert_ids": ["ABCDE12345"]}, None),
-    ("edr_close_alert", {"alert_ids": ["ZZZZZ99999"], "verdict": "false_positive"}, None),
-    ("edr_close_alert", {"alert_ids": ["ABCDE12345", "ZZZZZ99999"], "verdict": "false_positive"}, None),
-    ("edr_close_alert", {"alert_ids": [], "verdict": "false_positive"}, None),
-    ("edr_close_alert", {"verdict": "false_positive"}, None),
+    ("edr_close_alert", {"alert_ids": "ABCDE12345", "verdict": " false_positive ", **P}, ["edr|close|ABCDE12345"]),
+    # Held patterns pass the module's policy; the server holds them per request.
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "confidence": 99,
+                         "pattern": "converging_evidence"}, ["edr|close|ABCDE12345"]),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "confidence": 99,
+                         "pattern": "os_sealed_system"}, ["edr|close|ABCDE12345"]),
+    # No pattern, an unknown pattern, or confidence below 98: refused.
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "note": NOTE}, None),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "confidence": 99}, None),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "pattern": "pup"}, None),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "confidence": 97,
+                         "pattern": "pup"}, None),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "confidence": True,
+                         "pattern": "pup"}, None),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive", "confidence": 99,
+                         "pattern": "looks_fine"}, None),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "true_positive", **P}, None),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345"], **P}, None),
+    ("edr_close_alert", {"alert_ids": ["ZZZZZ99999"], "verdict": "false_positive", **P}, None),
+    ("edr_close_alert", {"alert_ids": ["ABCDE12345", "ZZZZZ99999"], "verdict": "false_positive", **P}, None),
+    ("edr_close_alert", {"alert_ids": [], "verdict": "false_positive", **P}, None),
+    ("edr_close_alert", {"verdict": "false_positive", **P}, None),
     ("edr_close_alert", "garbage", None),
-    ("edr_add_hash_exclusion", {"hashes": SHA1, "verdict": "false_positive", "alert_ids": ["ABCDE12345"]}, None),
+    ("edr_add_hash_exclusion", {"hashes": SHA1, "verdict": "false_positive", "alert_ids": ["ABCDE12345"], **P},
+     None),
     ("edr_network_contain", {"endpoint": "LAPTOP-12", "alert_ids": ["ABCDE12345"],
-                             "verdict": "false_positive"}, None),
+                             "verdict": "false_positive", **P}, None),
     ("edr_initiate_scan", {"endpoint": "LAPTOP-12"}, None),
     ("edr_add_hash_blocklist", {}, None),
     ("edr_add_path_exclusion", {}, None),
@@ -409,27 +428,40 @@ def test_auto_check_matrix(name, args, keys):
 
 
 def test_auto_check_refuses_badly_shaped_ids_even_if_allowed():
-    assert exw.auto_check("edr_close_alert", {"alert_ids": ["ab"], "verdict": "false_positive"},
+    assert exw.auto_check("edr_close_alert", {"alert_ids": ["ab"], "verdict": "false_positive", **P},
                           frozenset({"ab"}))[0] is None
-    assert exw.auto_check("edr_close_alert", {"alert_ids": ["a/b/c/d/e"], "verdict": "false_positive"},
+    assert exw.auto_check("edr_close_alert", {"alert_ids": ["a/b/c/d/e"], "verdict": "false_positive", **P},
                           frozenset({"a/b/c/d/e"}))[0] is None
+
+
+def test_named_patterns():
+    assert contract.AUTO_PATTERNS == ("os_sealed_system", "test_file", "pup", "converging_evidence")
+    assert contract.AUTO_HELD_PATTERNS == {"converging_evidence"} <= set(contract.AUTO_PATTERNS)
+    assert contract.AUTO_MIN_CONFIDENCE == 98 and contract.REASSESS_MAX_CONFIDENCE < 98
 
 
 def test_auto_hooks():
     assert exw.AUTO_ID_SHAPE is contract.AUTO_ID_SHAPE
     assert exw.AUTO_ID_SHAPE.fullmatch("ABCDE12345") and exw.AUTO_ID_SHAPE.fullmatch("a_b-c1")
     assert not exw.AUTO_ID_SHAPE.fullmatch("abcd") and not exw.AUTO_ID_SHAPE.fullmatch("x" * 65)
-    assert "never allowlist" in exw.AUTO_NOTE
+    assert "never allowlist" in exw.AUTO_NOTE and "pattern" in exw.AUTO_NOTE
     assert exw.auto_requester("U00000000B1") == "U00000000B1 (alert bot, automatic close)"
     tools = exw.auto_tools()
     assert [t["name"] for t in tools] == ["edr_close_alert"]
     assert tools[0]["description"].startswith("WRITE, AUTOMATIC CLOSE ONLY")
-    assert tools[0]["input_schema"] == contract.tool("edr_close_alert")["input_schema"]
+    schema, base = tools[0]["input_schema"], contract.tool("edr_close_alert")["input_schema"]
+    assert set(schema["properties"]) == set(base["properties"]) | {"confidence", "pattern"}
+    assert schema["properties"]["pattern"]["enum"] == list(contract.AUTO_PATTERNS)
+    assert set(schema["required"]) == set(base["required"]) | {"confidence", "pattern"}
     tools[0]["description"] = "mutated"
+    tools[0]["input_schema"]["properties"]["pattern"]["enum"].append("mutated")
     assert exw.auto_tools()[0]["description"].startswith("WRITE, AUTOMATIC CLOSE ONLY")
+    assert "mutated" not in exw.auto_tools()[0]["input_schema"]["properties"]["pattern"]["enum"]
+    # The write takes neither confidence nor pattern: both go into the note, which is the alert's audit trail.
     assert exw.auto_payload("edr_close_alert", {"alert_ids": ["ABCDE12345", "ABCDE12345"], "verdict": "FALSE_POSITIVE",
-                                                "note": NOTE, "requested_by": "x"}) == {
-        "alert_ids": ["ABCDE12345"], "verdict": "false_positive", "note": NOTE}
+                                                "note": NOTE, "requested_by": "x", **P}) == {
+        "alert_ids": ["ABCDE12345"], "verdict": "false_positive",
+        "note": "[Auto-close pattern test_file, 99% confidence] " + NOTE}
 
 
 def test_auto_requester_passes_the_example_writer():
@@ -481,9 +513,9 @@ def test_auto_id_pattern_skips_segment_words():
     assert [m.group(1) for m in rx.finditer(post)] == ["2614239137407374345"]
 
 
-# --- the app review specialist's inventory read (APP_TOOLS) ----------------------------------------------------------
+# --- the application-inventory read (APP_TOOLS; the app-review skill's lookups) ---------------------------------------
 
-def test_app_tools_are_separate_from_the_edr_specialists():
+def test_app_tools_are_a_separate_list():
     assert [t["name"] for t in contract.APP_TOOLS] == ["edr_app_hosts"] == [t["name"] for t in ex.APP_TOOLS]
     assert contract.APP_TOOL_NAMES == {"edr_app_hosts"} and not contract.APP_TOOL_NAMES & contract.TOOL_NAMES
     assert contract.tool("edr_app_hosts") is contract.APP_TOOLS[0]
