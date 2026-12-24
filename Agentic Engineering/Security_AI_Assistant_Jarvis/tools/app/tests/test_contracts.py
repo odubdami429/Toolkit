@@ -112,7 +112,8 @@ _WORDS = [codecs.decode(w, "rot13") for w in (
     "fragvary", "bxgn", "tbbtyr", "fhoyvzr", "qbccry", "pbqr42", "vaplqe", "ngynffvna", "wven", "pbasyhrapr",
     "cbjredhrel", "qrrc ivfvovyvgl", "fgbelyvar", "ergbby", "pebjqfgevxr", "qrsraqre", "pneoba oynpx", "cebbscbvag",
     "zvzrpnfg", "fcyhax", "freivprabj", "mfpnyre", "argfxbcr", "tvguho", "tvgyno", "ovgohpxrg", "cntreqhgl",
-    "bcftravr", "wnzs", "pybhqsyner", "mreb jver", "thneqqhgl", "qrcraqnobg")]
+    "bcftravr", "wnzs", "pybhqsyner", "mreb jver", "thneqqhgl", "qrcraqnobg", "qngnqbt", "fhzbybtvp",
+    "xnaqwv")]
 _SHORT = [codecs.decode(w, "rot13") for w in ("tjf", "wdy", "pdy", "fqy", "zdy", "f1", "nfn", "tyrna", "jvm")]
 BANNED = re.compile("|".join([re.escape(w) for w in _WORDS] + [r"\b" + re.escape(w) + r"\b" for w in _SHORT]),
                     re.IGNORECASE)

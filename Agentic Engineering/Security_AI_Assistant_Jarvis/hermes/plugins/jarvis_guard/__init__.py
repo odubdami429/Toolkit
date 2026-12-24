@@ -189,24 +189,52 @@ def _on_pre_gateway_dispatch(event: Any = None, **_: Any) -> Optional[dict[str, 
     return None
 
 
-JARVIS_TOOLS_TOOLSET = "mcp-jarvis_tools"
-# How Hermes may prefix an MCP tool's registry name; jarvis-tools signs and verifies its own (unprefixed) name.
-_MCP_NAME_PREFIXES = ("mcp__jarvis_tools__", "mcp_jarvis_tools_", "mcp-jarvis_tools-", "jarvis_tools__", "jarvis_tools_")
+# Every MCP server entry in config.yaml that points at the jarvis-tools container, and the tools each may carry. One
+# container, one entry per specialist, so each has its own Hermes call lock (config.yaml explains). A call is signed
+# only when its toolset is one of these and its name is on that entry's list; anything else goes unsigned and
+# jarvis-tools refuses it. hermes/tests/test_config.py keeps this equal to config.yaml.
+JARVIS_TOOLS_SERVERS: dict[str, frozenset[str]] = {
+    "jarvis_tools": frozenset({"search_tickets", "get_ticket_details", "search_wiki", "get_wiki_page_details",
+                               "enterprise_search", "enterprise_chat", "enterprise_read_document",
+                               "get_security_oncall", "page_security_oncall"}),
+    "jarvis_edr": frozenset({"ask_edr_specialist"}),
+    "jarvis_idp": frozenset({"ask_idp_specialist"}),
+    "jarvis_suite": frozenset({"ask_suite_specialist"}),
+    "jarvis_email_security": frozenset({"ask_email_security_specialist"}),
+    "jarvis_brand_protection": frozenset({"ask_brand_protection_specialist"}),
+    "jarvis_insider_risk": frozenset({"ask_insider_risk_specialist"}),
+    "jarvis_cloud_security": frozenset({"ask_cloud_security_specialist"}),
+    "jarvis_siem": frozenset({"ask_siem_specialist"}),
+    "jarvis_mdm": frozenset({"ask_mdm_specialist"}),
+    "jarvis_source_code": frozenset({"ask_source_code_specialist"}),
+    "jarvis_web": frozenset({"ask_web_research"}),
+}
+_TOOLSET_SERVERS = {f"mcp-{server}": server for server in JARVIS_TOOLS_SERVERS}
+
+
+def _mcp_name_prefixes(server: str) -> tuple[str, ...]:
+    """How Hermes may prefix an MCP tool's registry name (v0.23.1: ``mcp__<server>__``); jarvis-tools signs and
+    verifies its own (unprefixed) name."""
+    return (f"mcp__{server}__", f"mcp_{server}_", f"mcp-{server}-", f"{server}__", f"{server}_")
 
 
 def _jarvis_tools_name(tool_name: str) -> Optional[str]:
-    """The jarvis-tools tool name if this call goes to the jarvis_tools MCP server, else None."""
+    """The jarvis-tools tool name if this call goes to one of the jarvis-tools MCP entries, else None."""
     try:
         from tools.registry import registry
         toolset = registry.get_toolset_for_tool(tool_name)
     except Exception:
         toolset = None
-    if toolset != JARVIS_TOOLS_TOOLSET:
+    server = _TOOLSET_SERVERS.get(toolset or "")
+    if server is None:
         return None
-    for prefix in _MCP_NAME_PREFIXES:
+    bare = tool_name
+    for prefix in _mcp_name_prefixes(server):
         if tool_name.startswith(prefix):
-            return tool_name[len(prefix):]
-    return tool_name
+            bare = tool_name[len(prefix):]
+            break
+    # A name that isn't on this entry's list is left unsigned (jarvis-tools refuses it).
+    return bare if bare in JARVIS_TOOLS_SERVERS[server] else None
 
 
 # Requester work emails, from the requester's Slack ID (users.info), so jarvis-tools can act as the requester (e.g.
@@ -436,7 +464,8 @@ def _slack_write_handler(name: str):
                 if name == "create_slack_channel":
                     result = slack_write_tools.create_slack_channel(
                         _slack_write_client(), args, requester=b["actor_id"], team_id=_pinned_team(),
-                        audit_channel=os.environ.get("JARVIS_AUDIT_CHANNEL", "").strip())
+                        audit_channel=os.environ.get("JARVIS_AUDIT_CHANNEL", "").strip(),
+                        source_chat=b["chat_id"], source_thread=b["thread_id"])
                 else:
                     result = slack_write_tools.join_slack_channel(
                         _slack_write_client(), args, requester=b["actor_id"],

@@ -40,7 +40,11 @@ requester), ``refused`` (no org-domain requester to act as; nothing was sent), `
 ``enterprise_read_document(url?, id?)``
     One of: ``url`` (an https link from a result; preferred) or ``id`` (a document id from a result). Returns
     ``title``, ``url``, ``datasource``, ``type``, ``updated``, ``author``, ``content`` (plain text up to
-    ``MAX_DOC_CHARS``), ``content_truncated``, ``note``.
+    ``MAX_DOC_CHARS``), ``content_truncated``, ``note``. A ``not_found`` read means the link couldn't be opened (not
+    indexed under that link, or not visible to the requester); its ``next_step`` says so rather than calling the
+    document restricted, and keeps a search hit or chat answer about it usable, marked unverified. Chat platforms
+    often have several link forms for one message (an enterprise-wide host and a workspace host): an adapter that
+    knows the form its index uses rewrites the host before the lookup.
 
 Guardrails an implementation MUST enforce
 -----------------------------------------

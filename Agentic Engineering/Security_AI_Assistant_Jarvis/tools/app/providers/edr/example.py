@@ -1,7 +1,7 @@
 """EDR: EXAMPLE read adapter (skeleton).
 
 Implements the read interface from ``providers/__init__.py`` against ``contract.TOOLS`` (and ``contract.APP_TOOLS``,
-the app review specialist's inventory read). Generic input validation is
+the application-inventory read the app-review skill asks the EDR specialist for). Generic input validation is
 real (required parameters, types, caps, one-value-per-call, time-window rules) so the contract tests exercise it;
 every vendor call is a stub returning ``status: not_implemented``. Copy this file to ``<your_product>.py``, replace
 each ``# TODO: call your vendor API`` with real calls, put your query-language primer in ``QUERY_PRIMER``, register the

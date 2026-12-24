@@ -304,7 +304,10 @@ def _get_alert(c: ExampleClient, args: dict) -> dict:
     sid = session_id(first(args, ("session_id", "alert_id", "id")))
     max_events = num(args, "max_events", contract.DEFAULT_EVENTS, 0, contract.MAX_EVENTS)
     # TODO: call your vendor API: the alert detail, its notes and the highest-risk file events (events_truncated when
-    # cut). Include the console link.
+    # cut). Include the console link. When the alert's events come back fewer than its own counts, read the actor's
+    # file events over [begin - WINDOW_PAD_MS, end + WINDOW_PAD_MS] with the irm_search_events request, merge, and set
+    # session_event_count / events_source / events_complete (a failed fallback keeps the alerted events and sets
+    # events_fallback_error).
     return not_implemented("irm_get_alert", session_id=sid, max_events=max_events, console_url=console_url(sid))
 
 

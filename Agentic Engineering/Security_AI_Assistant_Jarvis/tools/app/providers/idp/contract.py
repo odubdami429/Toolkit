@@ -89,6 +89,13 @@ then also ``outcome_unknown: true``), ``requested_by`` (the verified requester t
     [names], "truncated": <True when the list hit the adapter's cap>, "message"?: <why, for anything but ok>}``.
     Groups only for ``ok``; every other status has ``groups: []`` and ``truncated: false``.
 
+``user_apps(client, email)`` (optional module function, not a model tool)
+    The same resolution, listing the user's assigned application (SSO app) instances instead: ``{"status", "email",
+    "user_status", "apps": [{"id": <app instance id>, "label": <display name>}], "truncated", "message"?}``. The AI-tool
+    entitlement check uses it when a sanctioned AI tool is granted by an app assignment rather than a group
+    (``SANCTIONED_AI_APPS``): many organisations grant an AI tool through dozens of groups that keep changing, and the
+    app assignment is the stable signal. An adapter without it can only answer group entitlement.
+
 Guardrails an implementation MUST enforce
 -----------------------------------------
 * Exact allowlist of outbound requests (method, path, query keys), checked before any network I/O. Every subject is

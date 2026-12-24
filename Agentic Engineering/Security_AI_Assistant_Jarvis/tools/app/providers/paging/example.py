@@ -7,7 +7,8 @@ it; the send is a stub returning ``status: not_implemented``. Copy this file to 
 ``# TODO: call your vendor API``, register it in ``providers/__init__.py`` and make the contract tests pass.
 
 Settings read here: ``PAGING_BASE_URL`` (the platform's event-ingest origin) and ``PAGING_API_TOKEN`` (the dedicated
-service's integration key).
+service's integration key); for the optional on-call lookup, ``PAGING_READ_URL``, ``PAGING_ONCALL_POLICY`` and
+``PAGING_READ_TOKEN`` (a read-only REST key).
 
 Dependencies: ``org`` and the standard library. Target: Python 3.12.
 """
@@ -16,7 +17,8 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Mapping
+from datetime import datetime, timezone
+from typing import Any, Callable, Mapping
 
 import org
 from providers.paging import contract
@@ -125,3 +127,68 @@ def run_tool(client: ExampleClient | None, name: str, args: Any, *, requester: s
         log.warning("paging tool failed internally: %s", type(e).__name__)
         return {"status": "error", "outcome_unknown": True, "message": f"Paging failed partway ({type(e).__name__}).",
                 "next_step": "Tell the analyst the page may not have gone out and to page from the on-call app."}
+
+
+# --- on-call lookup (read-only) --------------------------------------------------------------------------------------
+
+class ExampleOnCallReader:
+    """Holds the REST origin, the one escalation policy id and the read-only key. A real adapter adds its HTTP client
+    (one GET path for that one policy, no redirects, proxy env ignored) here."""
+
+    def __init__(self, base_url: str, policy_id: str, read_token: str):
+        self.base_url = base_url
+        self.policy_id = policy_id
+        self.__token = read_token
+        self.now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(base={self.base_url!r}, policy={self.policy_id!r}, token=<redacted>)"
+
+    __str__ = __repr__
+
+    def scrub(self, text: Any) -> str:
+        return str(text).replace(self.__token, "[api key]") if self.__token else str(text)
+
+
+def oncall_reader_from_env(env: Mapping[str, str]) -> ExampleOnCallReader | None:
+    """A reader when PAGING_READ_URL, PAGING_ONCALL_POLICY and PAGING_READ_TOKEN are set and well-formed, else None.
+    Never raises."""
+    try:
+        base = org.base_url(f"{contract.PREFIX}_READ_URL", env=env)
+    except ValueError:
+        log.warning("%s_READ_URL is not a bare https origin", contract.PREFIX)
+        return None
+    policy = str(env.get(f"{contract.PREFIX}_ONCALL_POLICY", "") or "").strip()
+    token = str(env.get(f"{contract.PREFIX}_READ_TOKEN", "") or "").strip()
+    if not (base and policy and token):
+        return None
+    if not contract.POLICY_ID_SHAPE.fullmatch(policy) or len(token) < 16 or not token.isascii() \
+            or _CONTROL.search(token) or " " in token:
+        log.info("on-call lookup settings malformed; lookup off")
+        return None
+    return ExampleOnCallReader(base, policy, token)
+
+
+def oncall_lookup(reader: ExampleOnCallReader | None, args: Any) -> dict:
+    """Who is on call for the configured policy, now or at args["when"]. Never raises."""
+    try:
+        if reader is None:
+            return {"status": "error", "message": "The on-call lookup is not configured on this host.",
+                    "next_step": "Tell the analyst to check who's on call in the on-call platform's app."}
+        a = args if isinstance(args, dict) else {}
+        as_of, why = contract.parse_when(a.get("when"), reader.now())
+        if as_of is None:
+            return {"status": "invalid_input", "message": why,
+                    "next_step": "Call again with a valid `when`, or omit it for right now."}
+        # TODO: call your vendor API: GET the on-call listing for reader.policy_id (never another policy) at `as_of`,
+        # with users included. One entry per level and user, sorted by level; flag deleted users (`warning`); scrub
+        # the key from any platform error text (reader.scrub).
+        return {"status": "not_implemented", "tool": contract.ONCALL_TOOL["name"],
+                "message": "get_security_oncall is not implemented by the example paging adapter.",
+                "next_step": "Tell the analyst to check who's on call in the on-call platform's app; never guess a "
+                             "name.",
+                "validated": {"policy": reader.policy_id, "as_of": as_of.strftime("%Y-%m-%dT%H:%M:%SZ")}}
+    except Exception as e:  # noqa: BLE001 - must never raise
+        log.warning("on-call lookup failed internally: %s", type(e).__name__)
+        return {"status": "error", "message": f"On-call lookup failed ({type(e).__name__}).",
+                "next_step": "Tell the analyst to check who's on call in the on-call platform's app."}

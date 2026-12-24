@@ -127,16 +127,19 @@ def validate_close(args: dict, requester: str) -> dict:
             raise _no_write(ex.refused(f"{disposition} is never set automatically: an automatic close is only for a "
                                        "high-confidence false_positive or benign_true_positive.",
                                        "Recommend the disposition instead. Nothing was written."))
+    pattern = re.sub(r"[^a-z_]", "", str(args.get("pattern") or "").strip().lower())[:40] if mode == "auto" else ""
     return {"session_id": sid, "disposition": disposition, "state": contract.DISPOSITION_STATE[disposition],
-            "note": note, "mode": mode, "confidence": confidence, "requester": requester.strip()[:200]}
+            "note": note, "mode": mode, "confidence": confidence, "pattern": pattern,
+            "requester": requester.strip()[:200]}
 
 
 def note_text(v: dict) -> tuple[str, bool]:
     """(the note written to the alert, truncated?): a stamp naming the verified requester, then the rationale."""
     who = v["requester"]
     if v["mode"] == "auto":
-        head = (f"{STAMP} Auto-closed {v['disposition']} at {v['confidence']}% confidence (automatic, Jarvis review; "
-                f"{who}).")
+        named = f", pattern {v['pattern']}" if v.get("pattern") else ""
+        head = (f"{STAMP} Auto-closed {v['disposition']} at {v['confidence']}% confidence (automatic, Jarvis "
+                f"review{named}; {who}).")
     else:
         head = f"{STAMP} Closed {v['disposition']} on analyst request ({who})."
     room = contract.MAX_NOTE - len(head) - 1

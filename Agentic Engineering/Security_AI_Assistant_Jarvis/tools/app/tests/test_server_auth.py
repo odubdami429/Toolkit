@@ -146,29 +146,31 @@ def test_refused_call_never_reaches_the_specialist(monkeypatch, caplog):
 
 def test_direct_caps_per_thread():
     key = "agent:main:slack:dm:T00000000:CAPTEST"
-    assert [server._direct_budget_ok(key, "enterprise_chat") for _ in range(3)] == [True, True, False]
+    assert [server._direct_budget_ok(key, "enterprise_chat") for _ in range(5)] == [True] * 4 + [False]
     assert server._direct_budget_ok(key + "-other", "enterprise_chat") is True
-    assert server.DIRECT_CAPS == {"search_tickets": 6, "get_ticket_details": 6, "search_wiki": 4,
-                                  "get_wiki_page_details": 6, "enterprise_search": 4, "enterprise_chat": 2,
-                                  "enterprise_read_document": 3}
+    # Raised when the internal-context searches moved from the specialists to Jarvis.
+    assert server.DIRECT_CAPS == {"search_tickets": 12, "get_ticket_details": 10, "search_wiki": 8,
+                                  "get_wiki_page_details": 8, "enterprise_search": 12, "enterprise_chat": 4,
+                                  "enterprise_read_document": 8, "get_security_oncall": 3}
 
 
 def test_direct_budget_exceeded_is_reported(monkeypatch):
     monkeypatch.setattr(server, "_direct_calls", {})
-    outs = [json.loads(run(server.enterprise_chat, "hi", signed("enterprise_chat"))) for _ in range(3)]
-    assert [o["status"] for o in outs[:2]] != ["budget_exceeded"] * 2
-    assert outs[2]["status"] == "budget_exceeded" and "2 per 10 minutes" in outs[2]["message"]
+    outs = [json.loads(run(server.enterprise_chat, "hi", signed("enterprise_chat"))) for _ in range(5)]
+    assert [o["status"] for o in outs[:4]] != ["budget_exceeded"] * 4
+    assert outs[4]["status"] == "budget_exceeded" and "4 per 10 minutes" in outs[4]["message"]
 
 
 # --- registry and tool surface ------------------------------------------------------------------------------------
 
 SPECIALIST_TOOLS = {"ask_edr_specialist", "ask_idp_specialist", "ask_suite_specialist",
                     "ask_email_security_specialist", "ask_brand_protection_specialist", "ask_insider_risk_specialist",
-                    "ask_cloud_security_specialist", "ask_source_code_specialist", "ask_app_review_specialist",
-                    "ask_web_research"}
-READ_ONLY_SPECIALISTS = {"ask_cloud_security_specialist", "ask_source_code_specialist", "ask_app_review_specialist",
-                         "ask_web_research"}
+                    "ask_cloud_security_specialist", "ask_siem_specialist", "ask_mdm_specialist",
+                    "ask_source_code_specialist", "ask_web_research"}
+READ_ONLY_SPECIALISTS = {"ask_cloud_security_specialist", "ask_siem_specialist", "ask_mdm_specialist",
+                         "ask_source_code_specialist", "ask_web_research"}
 DIRECT_TOOLS = set(server.DIRECT_CAPS)
+SEARCH_TOOLS = DIRECT_TOOLS - {"get_security_oncall"}
 ACTION_TOOLS = {"page_security_oncall"}
 WRITE_NAMES = {
     "edr": {"edr_close_alert", "edr_add_hash_exclusion", "edr_add_hash_blocklist", "edr_add_path_exclusion",
@@ -201,7 +203,7 @@ def test_tool_names_and_descriptions_are_vendor_neutral():
     mcp = _mcp_tools()
     names = set(mcp) | {t["name"] for spec in server.SPECIALISTS.values() for t in spec.tools}
     texts = [t.description or "" for t in mcp.values()] + [json.dumps(t) for t in _all_model_facing_tools()]
-    texts += [server.NO_ENTERPRISE_SEARCH_NOTE, server.mcp.instructions or "", json.dumps(server.NO_ACT_AS)]
+    texts += [server.REASSESS_NOTE, server.mcp.instructions or "", json.dumps(server.NO_ACT_AS)]
     texts += [dw.module.AUTO_NOTE for dw in server.DOMAIN_WRITES.values() if dw.can_auto_act]
     assert names and not [n for n in names if _VENDOR.search(n)]
     assert not [m.group(0) for t in texts if (m := _VENDOR.search(t))]
@@ -228,53 +230,69 @@ def test_direct_tool_parameters_and_descriptions():
     params = {n: set(tools[n].input_schema["properties"]) - {"jarvis_auth"} for n in DIRECT_TOOLS}
     assert params == {"search_tickets": {"query"}, "get_ticket_details": {"ticket_key"}, "search_wiki": {"query"},
                       "get_wiki_page_details": {"page_id"}, "enterprise_search": {"query"},
-                      "enterprise_chat": {"message"}, "enterprise_read_document": {"url", "id"}}
+                      "enterprise_chat": {"message"}, "enterprise_read_document": {"url", "id"},
+                      "get_security_oncall": {"when"}}
     adapter = {t["name"]: t["description"] for t in server.TICKETING_TOOLS + server.ENTERPRISE_SEARCH_TOOLS}
-    assert set(adapter) == DIRECT_TOOLS
-    for n in DIRECT_TOOLS:  # the configured adapter's description (it documents its query syntax), marked read-only
+    assert set(adapter) == SEARCH_TOOLS
+    for n in SEARCH_TOOLS:  # the configured adapter's description (it documents its query syntax), marked read-only
         assert tools[n].description == "Read-only. " + adapter[n]
+    assert tools["get_security_oncall"].description == server.paging_contract.ONCALL_TOOL["description"]
 
 
 def test_direct_description_fallback_when_a_domain_is_off(monkeypatch):
     monkeypatch.setattr(server, "TICKETING_TOOLS", [])
     monkeypatch.setattr(server, "ENTERPRISE_SEARCH_TOOLS", [])
-    for n in DIRECT_TOOLS:
+    for n in SEARCH_TOOLS:
         assert server._direct_description(n) == server._DIRECT_FALLBACK[n]
         assert not _VENDOR.search(server._DIRECT_FALLBACK[n])
 
 
 def test_specialists_by_domain():
     assert set(server.SPECIALISTS) == {"edr", "idp", "productivity_suite", "email_security", "brand_protection",
-                                       "insider_risk", "cloud_security", "source_code", "app_review", "web_research"}
+                                       "insider_risk", "cloud_security", "siem", "mdm", "source_code",
+                                       "web_research"}
     assert {k: s.max_iterations for k, s in server.SPECIALISTS.items()} == {
-        "edr": 50, "idp": 30, "productivity_suite": 30, "email_security": 30, "brand_protection": 40,
-        "insider_risk": 40, "cloud_security": 30, "source_code": 40, "app_review": 40, "web_research": 10}
+        "edr": 150, "idp": 90, "productivity_suite": 90, "email_security": 90, "brand_protection": 120,
+        "insider_risk": 120, "cloud_security": 90, "siem": 75, "mdm": 60, "source_code": 120, "web_research": 30}
     assert server.SPECIALISTS["web_research"].title == "Web research"
-    assert server.SPECIALISTS["app_review"].title == "App review"
     for k, s in server.SPECIALISTS.items():
-        if k not in ("web_research", "app_review"):
+        if k != "web_research":
             assert s.title == server.providers.DOMAINS[k].title
+    # Internal context is Jarvis's job: no specialist has ticket, wiki or enterprise search tools.
     internal = {"search_tickets", "get_ticket_details", "search_wiki", "get_wiki_page_details", "enterprise_search",
                 "enterprise_chat", "enterprise_read_document"}
-    for k in ("edr", "brand_protection", "insider_risk", "app_review"):
-        s = server.SPECIALISTS[k]
+    for k, s in server.SPECIALISTS.items():
         names = [t["name"] for t in s.tools]
         assert len(names) == len(set(names)), k
-        assert internal | {"web_search", "web_fetch"} <= set(names)
-        assert s.acts_as_requester and internal <= s.internal_tools
-        if k != "app_review":
-            assert s.internal_tools == internal and set(server.ADAPTERS[k].read.TOOL_NAMES) <= set(names)
+        assert not internal & set(names), k
+        assert not hasattr(s, "acts_as_requester")
+    for k in ("edr", "brand_protection", "insider_risk", "cloud_security"):
+        names = {t["name"] for t in server.SPECIALISTS[k].tools}
+        assert {"web_search", "web_fetch"} <= names and set(server.ADAPTERS[k].read.TOOL_NAMES) <= names, k
+    # The EDR specialist answers the app-review skill's inventory lookups: edr_app_hosts joined its reads, and its
+    # host and user names count as internal for the web-query screen.
+    edr = server.SPECIALISTS["edr"]
+    assert "edr_app_hosts" in {t["name"] for t in edr.tools} and edr.internal_tools == {"edr_app_hosts"}
+    assert server.SPECIALISTS["cloud_security"].internal_tools == server.ADAPTERS["cloud_security"].read.TOOL_NAMES
     assert "irm_check_ai_entitlement" in {t["name"] for t in server.SPECIALISTS["insider_risk"].tools}
-    for k in ("idp", "productivity_suite", "email_security"):
+    for k in ("idp", "productivity_suite", "email_security", "siem", "mdm", "source_code"):
         s = server.SPECIALISTS[k]
-        assert not s.acts_as_requester and not s.internal_tools
-        assert {t["name"] for t in s.tools} == set(server.ADAPTERS[k].read.TOOL_NAMES)
+        assert not s.internal_tools, k
+        assert {t["name"] for t in s.tools} == set(server.ADAPTERS[k].read.TOOL_NAMES), k
     assert {t["name"] for t in server.SPECIALISTS["web_research"].tools} == {"web_search", "web_fetch"}
     # Specialists get the adapter's tools (with the adapter's query-language primer), never write tools by default.
     edr_query = next(t for t in server.SPECIALISTS["edr"].tools if t["name"] == "edr_query")
     assert edr_query == next(t for t in server.ADAPTERS["edr"].read.TOOLS if t["name"] == "edr_query")
     for k, names in WRITE_NAMES.items():
         assert not names & {t["name"] for t in server.SPECIALISTS[k].tools}
+
+
+def test_edr_tool_takes_the_recheck_flags_and_others_dont():
+    tools = _mcp_tools()
+    assert set(tools["ask_edr_specialist"].input_schema["properties"]) - {"jarvis_auth"} == {
+        "question", "context", "release_held_close", "reassess_with_context"}
+    for name in SPECIALIST_TOOLS - {"ask_edr_specialist"}:
+        assert set(tools[name].input_schema["properties"]) - {"jarvis_auth"} == {"question", "context"}, name
 
 
 def test_specialist_prompts_are_fully_rendered():
@@ -443,13 +461,15 @@ def test_disabled_adapter_is_not_configured(monkeypatch):
     assert "not configured" in server._domain_read("idp", "idp_get_user", {"user": "a@acme.example"})["error"]
 
 
-def test_unconfigured_internal_tools_inside_a_specialist(monkeypatch):
-    monkeypatch.setitem(server.CLIENTS, "ticketing", None)
-    monkeypatch.setitem(server.CLIENTS, "enterprise_search", None)
-    r = server._specialist_read("edr", "search_tickets", {"query": "x"}, act_as=EMAIL)
-    assert r["status"] == "error" and "Ticketing and wiki is not configured" in r["error"]
-    r = server._specialist_read("edr", "enterprise_search", {"query": "x"}, act_as=EMAIL)
-    assert r["status"] == "error" and "Enterprise search is not configured" in r["error"]
+def test_specialists_cant_reach_internal_search_tools(clean):
+    """Even if a model names a ticket or enterprise search tool, a specialist's read router never sends it to those
+    adapters: internal context comes only from Jarvis, in the brief."""
+    tickets, search = record_reads(clean, "ticketing"), record_reads(clean, "enterprise_search")
+    for domain in ("edr", "brand_protection", "insider_risk"):
+        seen = ask(clean, domain)
+        for name, args in (("search_tickets", {"query": "x"}), ("enterprise_search", {"query": "x"})):
+            assert seen["run"](name, args).get("status") != "ok", (domain, name)
+    assert tickets == [] and search == []
 
 
 def test_unconfigured_direct_tool(monkeypatch):
@@ -465,10 +485,13 @@ def test_unconfigured_direct_tool(monkeypatch):
 
 def test_mcp_specialist_tool_runs_through_auth(monkeypatch):
     monkeypatch.setitem(server.CLIENTS, "edr", None)
-    out = json.loads(run(server.ask_edr_specialist, "q", "", signed("ask_edr_specialist")))
+    out = json.loads(run(server.ask_edr_specialist, "q", "", False, False, signed("ask_edr_specialist")))
     assert "not configured" in out["error"]
-    out = json.loads(run(server.ask_edr_specialist, "q", "", signed("ask_idp_specialist")))  # signed for another tool
-    assert out["status"] == "refused"
+    out = json.loads(run(server.ask_edr_specialist, "q", "", False, False, signed("ask_idp_specialist")))
+    assert out["status"] == "refused"  # signed for another tool
+    monkeypatch.setitem(server.CLIENTS, "idp", None)
+    out = json.loads(run(server.ask_idp_specialist, "q", "", signed("ask_idp_specialist")))
+    assert "not configured" in out["error"]
 
 
 def test_web_research_needs_no_client(monkeypatch):
@@ -527,12 +550,8 @@ def test_email_content_reads_reach_the_example_adapter_with_the_requester(clean)
 
 def test_enterprise_search_acts_as_the_signed_requester(clean):
     got = record_reads(clean, "enterprise_search")
-    for domain in ("edr", "brand_protection", "insider_risk"):
-        seen = ask(clean, domain)
-        assert seen["run"]("enterprise_search", {"query": "x"}) == {"status": "ok"}
-    assert [(n, c) for n, _, c in got] == [("enterprise_search", {"act_as": EMAIL})] * 3
     out = json.loads(run(server.enterprise_search, "hash", signed("enterprise_search")))
-    assert out == {"status": "ok"} and got[-1][2] == {"act_as": EMAIL}
+    assert out == {"status": "ok"} and got == [("enterprise_search", {"query": "hash"}, {"act_as": EMAIL})]
 
 
 def test_enterprise_search_through_the_example_adapter(clean):
@@ -549,27 +568,23 @@ def test_enterprise_search_refused_without_an_org_requester(clean, who):
     got = record_reads(clean, "enterprise_search")
     for name, args in (("enterprise_search", {"query": "x"}), ("enterprise_chat", {"message": "x"}),
                        ("enterprise_read_document", {"url": "https://docs.example.test/1"})):
-        r = server._specialist_read("edr", name, args, act_as=who)
+        r = server._domain_read("enterprise_search", name, args, act_as=who)
         assert r["status"] == "refused" and "acts as the requester" in r["message"], (name, who)
         out = json.loads(run(server._run_direct, name, args, signed(name, email=who)))
         assert out["status"] == "refused", (name, who)
     assert got == []
 
 
-def test_enterprise_search_refused_for_the_alert_bot(clean):
+def test_enterprise_search_refused_for_the_alert_bot_without_the_service_account(clean):
     got = record_reads(clean, "enterprise_search")
+    assert server.ENTERPRISE_SEARCH_BOT_ENABLED is False  # off unless the secret switch says "true"
     out = json.loads(run(server.enterprise_search, "x", signed("enterprise_search", actor=BOT, email="")))
     assert out["status"] == "refused" and got == []
-    seen = ask(clean, "edr", actor=BOT, email="")
-    assert not seen["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES
-    assert seen["run"]("enterprise_search", {"query": "x"})["status"] == "refused"  # even if the model calls it
-    assert got == []
 
 
 def test_ticketing_reads_route_to_the_ticketing_adapter(clean):
     got = record_reads(clean, "ticketing")
-    seen = ask(clean, "brand_protection")
-    seen["run"]("search_tickets", {"query": "q"})
+    run(server.search_tickets, "q", signed("search_tickets"))
     run(server.get_ticket_details, "SEC-1", signed("get_ticket_details"))
     assert [(n, a, c) for n, a, c in got] == [("search_tickets", {"query": "q"}, {}),
                                                ("get_ticket_details", {"ticket_key": "SEC-1"}, {})]
@@ -632,25 +647,16 @@ def test_ai_entitlement_routed_to_the_idp_adapter(clean):
     assert server._specialist_read("edr", "irm_check_ai_entitlement", {"email": "a@acme.example"})["status"] != "ok"
 
 
-def test_no_enterprise_search_for_the_alert_bot(clean):
+def test_alert_bot_note_without_internal_search_tools(clean):
     for domain, read in (("edr", "edr_get_alert"), ("brand_protection", "brand_search_alerts"),
                          ("insider_risk", "irm_search_alerts")):
         seen = ask(clean, domain, actor=BOT, email="")
-        assert not seen["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES
-        assert {read, "search_tickets", "search_wiki"} <= seen["names"]
+        assert read in seen["names"] and not seen["names"] & (server.ENTERPRISE_SEARCH_TOOL_NAMES | {"search_tickets"})
         assert f"started by the {server.org.ALERT_BOT_NAME}" in seen["note"]
-        assert seen["note"].endswith(server.NO_ENTERPRISE_SEARCH_NOTE)
-        # The prompt carries the check the note points to.
-        assert "no-enterprise-search internal-context check" in " ".join(server.SPECIALISTS[domain].prompt.split())
-
-
-def test_people_keep_enterprise_search(clean):
-    for domain in ("edr", "brand_protection", "insider_risk"):
-        seen = ask(clean, domain, actor=READER, email="a@acme.example")
-        assert server.ENTERPRISE_SEARCH_TOOL_NAMES <= seen["names"] and seen["note"] == ""
-    # A person without a signed email has nobody to act as: same as the alert bot, minus the alert-bot line.
-    seen = ask(clean, "edr", actor=READER, email="")
-    assert not seen["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES and seen["note"] == server.NO_ENTERPRISE_SEARCH_NOTE
+        # The prompt reads Jarvis's internal-context section instead of searching.
+        assert "Internal context (from Jarvis" in server.SPECIALISTS[domain].prompt, domain
+    seen = ask(clean, "edr", actor=READER, email="a@acme.example")
+    assert seen["note"] == ""
 
 
 # --- writes: generic gating ---------------------------------------------------------------------------------------
@@ -826,6 +832,10 @@ EMAIL_CONSOLE = os.environ["EMAIL_SECURITY_CONSOLE_URL"]
 EMAIL_BASE = os.environ["EMAIL_SECURITY_BASE_URL"]
 
 
+EDR_P = {"confidence": 99, "pattern": "test_file"}  # a named pattern at >= 98%
+EDR_PREFIX = "[Auto-close pattern test_file, 99% confidence] "
+
+
 def edr_post(*ids, origin=EDR_CONSOLE):
     return "New threat\n" + "\n".join(f"<{origin}/alerts/{i}|view alert>" for i in ids)
 
@@ -891,7 +901,10 @@ def test_edr_auto_close_fp_only_listed_ids_once(auto):
     assert not (WRITE_NAMES["edr"] - {"edr_close_alert"}) & seen["names"]
     assert seen["tools"]["edr_close_alert"]["description"].startswith("WRITE, AUTOMATIC CLOSE ONLY")
     r = seen["run"]
-    note = {"note": NOTE}
+    note = {"note": NOTE, **EDR_P}
+    assert r("edr_close_alert", {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE})["status"] == "refused"
+    assert r("edr_close_alert", {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE, "confidence": 97,
+                                 "pattern": "pup"})["status"] == "refused"
     assert r("edr_close_alert", {"alert_ids": [T1], "verdict": "true_positive", **note})["status"] == "refused"
     assert r("edr_close_alert", {"alert_ids": [T3], "verdict": "false_positive", **note})["status"] == "refused"
     assert r("edr_close_alert", {"alert_ids": [T1, T3], "verdict": "false_positive", **note})["status"] == "refused"
@@ -930,7 +943,7 @@ def test_edr_auto_close_through_the_example_writer(auto):
     """auto_payload normalises the arguments, and the automatic requester passes the real writer's gate."""
     seen = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(T1))
     out = seen["run"]("edr_close_alert", {"alert_ids": [T1, T1], "verdict": "FALSE_POSITIVE", "note": NOTE,
-                                          "requested_by": "ceo@acme.example"})
+                                          "requested_by": "ceo@acme.example", **EDR_P})
     assert out["status"] == "not_implemented", out
     assert out["requested_by"] == f"{BOT} (alert bot, automatic close)"
     assert out["validated"]["alert_ids"] == [T1] and out["validated"]["verdict"] == "false_positive"
@@ -941,8 +954,9 @@ def test_auto_payload_is_what_the_writer_gets(auto):
     w = fake_writes(auto, "edr")
     r = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(T1))["run"]
     assert r("edr_close_alert", {"alert_ids": [T1, T1], "verdict": "False_Positive", "note": NOTE,
-                                 "extra": "dropped"})["status"] == "ok"
-    assert w.calls[0][1] == {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE}
+                                 "extra": "dropped", **EDR_P})["status"] == "ok"
+    # The pattern and confidence travel in the note (the alert's audit trail), not as write parameters.
+    assert w.calls[0][1] == {"alert_ids": [T1], "verdict": "false_positive", "note": EDR_PREFIX + NOTE}
 
 
 def test_auto_payload_missing_is_identity(auto):
@@ -951,7 +965,7 @@ def test_auto_payload_missing_is_identity(auto):
     mod = type("M", (), {h: getattr(real, h) for h in server.AUTO_HOOKS})  # no auto_payload
     auto.setitem(server.DOMAIN_WRITES, "edr", dataclasses.replace(server.DOMAIN_WRITES["edr"], module=mod))
     r = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(T1))["run"]
-    args = {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE, "extra": 1}
+    args = {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE, "extra": 1, **EDR_P}
     assert r("edr_close_alert", args)["status"] == "ok" and w.calls[0][1] == args
 
 
@@ -982,7 +996,7 @@ def test_broken_auto_payload_sends_nothing(auto):
     mod = type("M", (), {**{h: getattr(real, h) for h in server.AUTO_HOOKS}, "auto_payload": staticmethod(boom)})
     auto.setitem(server.DOMAIN_WRITES, "edr", dataclasses.replace(server.DOMAIN_WRITES["edr"], module=mod))
     out = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(T1))["run"](
-        "edr_close_alert", {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE})
+        "edr_close_alert", {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE, **EDR_P})
     assert out["status"] == "error" and w.calls == []
 
 
@@ -991,7 +1005,7 @@ def test_auto_hourly_cap_per_domain(auto):
     fake_writes(auto, "edr")
     ids = [str(2614200000000000100 + i) for i in range(3)]
     r = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(*ids))["run"]
-    fp = {"verdict": "false_positive", "note": NOTE}
+    fp = {"verdict": "false_positive", "note": NOTE, **EDR_P}
     assert r("edr_close_alert", {"alert_ids": ids[:2], **fp})["status"] == "ok"
     out = r("edr_close_alert", {"alert_ids": ids[2:], **fp})
     assert out["status"] == "refused" and "cap" in out["message"]
@@ -999,7 +1013,8 @@ def test_auto_hourly_cap_per_domain(auto):
     fake_writes(auto, "brand_protection")
     b = ask(auto, "brand_protection", actor=BOT, email="", alert_post=f"{BRAND_CONSOLE}/alerts/ABC-1")["run"]
     assert b("brand_update_alert", {"alert_id": "ABC-1", "state": "archived", "mode": "auto",
-                                    "verdict": "false_positive", "confidence": 99, "note": NOTE})["status"] == "ok"
+                                    "verdict": "false_positive", "confidence": 99, "pattern": "settled_asset",
+                                    "note": NOTE})["status"] == "ok"
     # An hour later the cap has room again.
     server._auto_done.update({k: (d, t - 3600) for k, (d, t) in server._auto_done.items()})
     assert r("edr_close_alert", {"alert_ids": ids[2:], **fp})["status"] == "ok"
@@ -1010,7 +1025,8 @@ def test_auto_batch_over_the_cap_is_refused_whole(auto):
     w = fake_writes(auto, "edr")
     ids = [str(2614200000000000100 + i) for i in range(3)]
     r = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(*ids))["run"]
-    assert r("edr_close_alert", {"alert_ids": ids, "verdict": "false_positive", "note": NOTE})["status"] == "refused"
+    assert r("edr_close_alert", {"alert_ids": ids, "verdict": "false_positive", "note": NOTE,
+                                 **EDR_P})["status"] == "refused"
     assert w.calls == [] and server._auto_done == {}
 
 
@@ -1022,8 +1038,12 @@ def test_brand_auto_archive_only_signed_ids_and_policy(auto):
     assert seen["tools"]["brand_update_alert"]["description"].startswith("AUTOMATIC ARCHIVE ONLY")
     r = seen["run"]
     ok = {"alert_id": f"{BRAND_CONSOLE}/domains/ABC-37157", "state": "archived", "mode": "auto",
-          "verdict": "false_positive", "confidence": 98, "note": "Acme Juice Bar staff login, unrelated company."}
+          "verdict": "false_positive", "confidence": 98, "pattern": "unrelated_business",
+          "note": "Acme Juice Bar staff login, unrelated company."}
+    assert seen["tools"]["brand_update_alert"]["input_schema"]["properties"]["pattern"]["enum"] == [
+        "settled_asset", "unrelated_business", "already_reviewed"]
     for bad in ({**ok, "confidence": 95}, {**ok, "mode": "analyst_requested"}, {**ok, "state": "taken_down"},
+                {k: v for k, v in ok.items() if k != "pattern"}, {**ok, "pattern": "looks_fine"},
                 {**ok, "alert_id": "ABC-1"}, {**ok, "alert_id": "ABC-37158"}, {**ok, "verdict": "true_positive"},
                 {**ok, "alert_id": f"{BRAND_BASE}/domains/ABC-37158"}):
         assert r("brand_update_alert", bad)["status"] == "refused"
@@ -1036,9 +1056,10 @@ def test_brand_auto_archive_only_signed_ids_and_policy(auto):
 def test_brand_auto_archive_through_the_example_writer(auto):
     r = ask(auto, "brand_protection", actor=BOT, email="", alert_post=f"{BRAND_CONSOLE}/domains/ABC-37157")["run"]
     out = r("brand_update_alert", {"alert_id": "ABC-37157", "state": "archived", "mode": "auto",
-                                   "verdict": "false_positive", "confidence": 99, "note": NOTE})
+                                   "verdict": "false_positive", "confidence": 99, "pattern": "already_reviewed",
+                                   "note": NOTE})
     assert out["status"] == "not_implemented" and out["requested_by"] == f"{BOT} (alert bot, automatic)"
-    assert "99% confidence" in out["comment"]
+    assert "99% confidence (automatic, Jarvis review, pattern already_reviewed;" in out["comment"]
 
 
 def test_email_auto_actions_policy(auto):
@@ -1094,14 +1115,16 @@ def test_irm_auto_close_only_signed_ids_and_policy(auto):
     assert "irm_close_alert" in seen["names"] and SID in seen["note"]
     assert seen["tools"]["irm_close_alert"]["description"].startswith("AUTOMATIC CLOSE ONLY")
     r = seen["run"]
-    ok = {"session_id": link, "disposition": "false_positive", "mode": "auto", "confidence": 98,
+    ok = {"session_id": link, "disposition": "false_positive", "mode": "auto", "confidence": 98, "pattern": "misfire",
           "note": "Likely benign / false positive, 98% confidence. " + NOTE}
     for bad in ({**ok, "confidence": 97}, {**ok, "mode": "analyst_requested"}, {**ok, "disposition": "true_positive"},
-                {**ok, "disposition": "closed"}, {**ok, "session_id": "1789055499205_0"}):
+                {**ok, "disposition": "closed"}, {**ok, "session_id": "1789055499205_0"},
+                {k: v for k, v in ok.items() if k != "pattern"}, {**ok, "pattern": "sanctioned_ai"}):
         assert r("irm_close_alert", bad)["status"] == "refused"
     assert r("irm_close_alert", ok)["status"] == "ok"
     assert w.calls[0][2] == f"{BOT} (alert bot, automatic)"
-    assert r("irm_close_alert", {**ok, "disposition": "benign_true_positive"})["status"] == "refused"  # once
+    assert r("irm_close_alert", {**ok, "disposition": "benign_true_positive",
+                                 "pattern": "sanctioned_ai"})["status"] == "refused"  # once
     assert len(w.calls) == 1
 
 
@@ -1110,8 +1133,8 @@ def test_irm_writes_for_writers_and_entitlement(clean):
     fake_reads(clean, "insider_risk")
     seen = ask(clean, "insider_risk")
     assert {"irm_search_alerts", "irm_get_alert", "irm_search_events", "irm_check_ai_entitlement", "irm_close_alert",
-            "search_tickets", "enterprise_search", "web_search"} <= seen["names"]
-    assert seen["run"]("enterprise_search", {"query": "x"})["act_as"] == EMAIL
+            "web_search"} <= seen["names"]
+    assert not {"search_tickets", "enterprise_search"} & seen["names"]
     ok = {"session_id": SID, "disposition": "false_positive", "note": NOTE}
     assert seen["run"]("irm_close_alert", ok)["status"] == "ok"
     assert w.calls[0][2] == REQUESTER
@@ -1141,8 +1164,8 @@ def test_auto_actions_are_audited(auto, caplog):
     fake_writes(auto, "edr")
     with caplog.at_level(logging.INFO, logger="jarvis_tools"):
         r = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(T1))["run"]
-        r("edr_close_alert", {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE})
-        r("edr_close_alert", {"alert_ids": [T1], "verdict": "true_positive", "note": NOTE})
+        r("edr_close_alert", {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE, **EDR_P})
+        r("edr_close_alert", {"alert_ids": [T1], "verdict": "true_positive", "note": NOTE, **EDR_P})
     lines = [json.loads(m) for m in (x.getMessage() for x in caplog.records) if m.startswith("{")]
     assert [(x["status"], x["actor"]) for x in lines if x["jarvis_tools"] == "auto_action"] == [
         ("ok", BOT), ("refused", BOT)]
@@ -1153,66 +1176,74 @@ def test_alert_bot_note():
     assert server._alert_bot_note(WRITER, [T1], "edr") == ""
     note = server._alert_bot_note(BOT, [T1], "edr")
     assert T1 in note and note.startswith(f"This request was started by the {server.org.ALERT_BOT_NAME}")
-    assert note.endswith(server.DOMAIN_WRITES["edr"].module.AUTO_NOTE + T1 + ".")
+    assert server.DOMAIN_WRITES["edr"].module.AUTO_NOTE + T1 + "." in note
+    assert "Held on this request: `converging_evidence`" in note and "_Close held for context:" in note
+    released = server._alert_bot_note(BOT, [T1], "edr", release_held=True)
+    assert "are released on this request" in released and "Held on this request" not in released
+    # Domains without held patterns get no held line.
+    assert server._alert_bot_note(BOT, ["ABC-1"], "brand_protection").endswith("ABC-1.")
     assert "recommend only" in server._alert_bot_note(BOT, [], "edr")
     assert "recommend only" in server._alert_bot_note(BOT, [T1], "idp")
 
 
-# --- cloud security, source code and app review specialists ------------------------------------------------------
+# --- cloud security, SIEM, device management and source code specialists ----------------------------------------
 
 def test_new_specialists_tool_sets():
     cloud = server.SPECIALISTS["cloud_security"]
     cloud_names = set(server.ADAPTERS["cloud_security"].read.TOOL_NAMES)
     assert {t["name"] for t in cloud.tools} == cloud_names | {"web_search", "web_fetch"}
-    assert cloud.internal_tools == cloud_names and not cloud.acts_as_requester  # every result feeds the web screen
+    assert cloud.internal_tools == cloud_names  # every result feeds the web screen
+    assert "cloud_get_advisory_matches" in cloud_names
     code = server.SPECIALISTS["source_code"]
     assert {t["name"] for t in code.tools} == set(server.ADAPTERS["source_code"].read.TOOL_NAMES)  # no web, no internal
     search = next(t for t in code.tools if t["name"] == "code_search")
     assert search == next(t for t in server.ADAPTERS["source_code"].read.TOOLS if t["name"] == "code_search")
-    apps = server.SPECIALISTS["app_review"]
-    names = {t["name"] for t in apps.tools}
-    assert names == ({"edr_app_hosts", "edr_lookup_device", "edr_query", "web_search", "web_fetch"}
-                     | server.INTERNAL_TOOL_NAMES)
-    assert not names & {"edr_get_alert", "edr_close_alert", "edr_network_contain"}
-    assert {"edr_app_hosts", "edr_lookup_device"} <= apps.internal_tools and "edr_query" not in apps.internal_tools
-    assert "edr_app_hosts" not in {t["name"] for t in server.SPECIALISTS["edr"].tools}
+    # SIEM and device management: their own reads only (customer data, people and serials: no web tools).
+    for k in ("siem", "mdm"):
+        s = server.SPECIALISTS[k]
+        assert {t["name"] for t in s.tools} == set(server.ADAPTERS[k].read.TOOL_NAMES), k
+        assert not server.DOMAIN_WRITES.get(k), k  # read-only domains
+    # The app review is a Hermes skill now, not a specialist.
+    assert "app_review" not in server.SPECIALISTS and "ask_app_review_specialist" not in server.SPECIALIST_TOOLS
 
 
 def test_wall_clocks():
-    assert server.SPECIALISTS["edr"].wall_clock_s == server.MAX_WALL_CLOCK_S == 600
+    assert server.SPECIALISTS["edr"].wall_clock_s == server.MAX_WALL_CLOCK_S == 1800
     import specialist
     for k, s in server.SPECIALISTS.items():
         assert s.wall_clock_s <= server.MAX_WALL_CLOCK_S, k
         if k != "edr":
-            assert s.wall_clock_s == specialist.WALL_CLOCK_S == 480, k
-    # A call signed at dispatch may wait behind others for most of the Hermes turn deadline: the skew window covers it.
-    assert server.MAX_SKEW_S >= server.MAX_WALL_CLOCK_S + 60
-    assert server.verify_auth("enterprise_search", signed(ts=int(time.time()) - 700))[1] is None
+            assert s.wall_clock_s == specialist.WALL_CLOCK_S == 1440, k
+    # A call signed at dispatch may wait behind another person's call to the same specialist for most of the Hermes
+    # turn deadline: the skew window covers it.
+    assert server.MAX_SKEW_S >= server.MAX_WALL_CLOCK_S + 60 and server.MAX_SKEW_S == 2160
+    assert server.verify_auth("enterprise_search", signed(ts=int(time.time()) - 2100))[1] is None
 
 
-def test_app_review_reads_go_to_the_edr_adapter(clean):
-    got = record_reads(clean, "edr")
-    seen = ask(clean, "app_review", actor=READER, email="r@acme.example")
-    assert seen["out"] == "ok" and seen["note"] == ""
-    assert seen["run"]("edr_app_hosts", {"app_name": "R.app", "publisher": "P"}) == {"status": "ok"}
-    assert seen["run"]("edr_query", {"query": "x"}) == {"status": "ok"}
-    assert [n for n, _, _ in got] == ["edr_app_hosts", "edr_query"] and all(c == {} for _, _, c in got)
-    for name in ("edr_get_alert", "edr_close_alert", "cloud_search_issues"):
-        assert seen["run"](name, {})["status"] == "error"
-    assert len(got) == 2
-    clean.setitem(server.CLIENTS, "edr", None)  # no EDR: no app review
-    out = json.loads(run(server._run_specialist, "ask_app_review_specialist", server.SPECIALISTS["app_review"], "q",
-                         "", signed("ask_app_review_specialist")))
-    assert out["error"] == "App review is not configured on this host"
+def test_siem_and_mdm_reads_route_to_their_adapters(clean):
+    for domain, name, args in (("siem", "siem_list_indexes", {}), ("mdm", "mdm_find_devices", {"user": "pat"})):
+        got = record_reads(clean, domain)
+        seen = ask(clean, domain, actor=READER, email="r@acme.example")
+        assert seen["out"] == "ok" and seen["note"] == ""
+        assert seen["run"](name, args) == {"status": "ok"} and got == [(name, args, {})]
 
 
-def test_app_review_prompt_takes_the_edr_providers_addendum(monkeypatch, tmp_path):
+def test_egress_reference_goes_to_the_specialists_that_judge_ips(monkeypatch, tmp_path):
     root = tmp_path / "specialists"
-    (root / "app_review" / "providers").mkdir(parents=True)
-    (root / "app_review" / "prompt.md").write_text("Apps for {{ORG_NAME}}.", encoding="utf-8")
-    (root / "app_review" / "providers" / "example.md").write_text("EDR query example.", encoding="utf-8")
+    for d in ("edr", "siem", "email_security"):
+        (root / d).mkdir(parents=True)
+        (root / d / "prompt.md").write_text(f"{d} prompt.", encoding="utf-8")
     monkeypatch.setattr(server, "HERE", tmp_path)
-    assert server._prompt("app_review") == "Apps for Acme Corp.\n\nEDR query example."
+    monkeypatch.setattr(server, "EGRESS_NOTE", "\n\n# {{ORG_NAME}} egress\n")
+    assert server._prompt("edr") == "edr prompt.\n\n# {{ORG_NAME}} egress\n"
+    assert server._prompt("siem").endswith("egress\n")
+    assert server._prompt("email_security") == "email_security prompt."  # doesn't judge IPs
+    monkeypatch.setattr(server, "EGRESS_NOTE", "")  # no corporate_egress.md: nothing appended
+    assert server._prompt("edr") == "edr prompt."
+    assert server.EGRESS_SPECIALISTS == {"edr", "idp", "productivity_suite", "insider_risk", "cloud_security",
+                                         "siem", "mdm"}
+    example = Path(server.__file__).resolve().parent / "specialists" / "corporate_egress.example.md"
+    assert server.org.render(example.read_text(encoding="utf-8")).startswith("# Acme Corp egress addresses")
 
 
 def test_cloud_security_reads_route_to_its_adapter(clean):
@@ -1244,7 +1275,7 @@ def test_source_code_gate_runs_after_auth(clean):
     assert out["status"] == "refused" and "jarvis_auth" in out["reason"]
 
 
-# --- enterprise search as the service account on alert-bot requests ---------------------------------------------
+# --- enterprise search as the service account on alert-bot turns (Jarvis's own direct tools) ------------------
 
 @pytest.fixture
 def search_bot(clean):
@@ -1254,48 +1285,38 @@ def search_bot(clean):
 
 def test_alert_bot_searches_as_the_service_account(search_bot, caplog):
     got = record_reads(search_bot, "enterprise_search")
-    for domain in ("edr", "brand_protection", "insider_risk", "app_review"):
-        seen = ask(search_bot, domain, actor=BOT, email="")
-        assert server.ENTERPRISE_SEARCH_TOOL_NAMES <= seen["names"], domain
-        assert seen["note"].endswith(server.ENTERPRISE_SEARCH_BOT_NOTE), domain
-        assert "svc-security@acme.example" in seen["note"] and server.NO_ENTERPRISE_SEARCH_NOTE not in seen["note"]
-        with caplog.at_level(logging.INFO, logger="jarvis_tools"):
-            assert seen["run"]("enterprise_search", {"query": "hash"}) == {"status": "ok"}
-    assert [c for _, _, c in got] == [{"act_as": "svc-security@acme.example"}] * 4
+    with caplog.at_level(logging.INFO, logger="jarvis_tools"):
+        out = json.loads(run(server.enterprise_search, "hash", signed("enterprise_search", actor=BOT, email="")))
+    assert out == {"status": "ok"} and got == [("enterprise_search", {"query": "hash"},
+                                                 {"act_as": "svc-security@acme.example"})]
     lines = [json.loads(r.getMessage()) for r in caplog.records if "enterprise_search_bot_call" in r.getMessage()]
-    assert len(lines) == 4 and {ln["act_as"] for ln in lines} == {"svc-security@acme.example"}
-    assert lines[0]["query"] == "hash" and lines[0]["actor"] == BOT
+    assert len(lines) == 1 and lines[0]["act_as"] == "svc-security@acme.example"
+    assert lines[0]["query"] == "hash" and lines[0]["actor"] == BOT and lines[0]["specialist"] == "jarvis"
 
 
-def test_service_account_calls_are_capped_per_request(search_bot):
+def test_service_account_calls_are_capped_per_thread(search_bot):
     record_reads(search_bot, "enterprise_search")
-    seen = ask(search_bot, "edr", actor=BOT, email="")
+    assert server.ENTERPRISE_SEARCH_BOT_CAPS == {"enterprise_search": 16, "enterprise_chat": 4,
+                                                 "enterprise_read_document": 8}
     for tool, cap in server.ENTERPRISE_SEARCH_BOT_CAPS.items():
-        outs = [seen["run"](tool, {"query": "x", "message": "x", "url": "https://d.example.test/1"})["status"]
+        args = {"enterprise_search": {"query": "x"}, "enterprise_chat": {"message": "x"},
+                "enterprise_read_document": {"url": "https://d.example.test/1", "id": ""}}[tool]
+        outs = [json.loads(run(server._run_direct, tool, args, signed(tool, actor=BOT, email="")))["status"]
                 for _ in range(cap + 2)]
         assert outs == ["ok"] * cap + ["budget_exceeded"] * 2, tool
-    # Other tools are not counted.
-    assert seen["run"]("search_tickets", {"query": "x"})["status"] != "budget_exceeded"
-    # Each request has its own budget.
-    assert ask(search_bot, "edr", actor=BOT, email="")["run"]("enterprise_chat", {"message": "x"})["status"] == "ok"
 
 
 def test_service_account_never_for_people_or_when_off(search_bot):
     got = record_reads(search_bot, "enterprise_search")
-    seen = ask(search_bot, "edr", actor=READER, email="r@acme.example")
-    assert seen["note"] == "" and seen["run"]("enterprise_search", {"query": "x"}) == {"status": "ok"}
-    assert got[-1][2] == {"act_as": "r@acme.example"}
-    seen = ask(search_bot, "edr", actor=READER, email="")  # a person without an email is not the bot
-    assert not seen["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES
-    assert seen["note"] == server.NO_ENTERPRISE_SEARCH_NOTE
-    for off in ((server, "ENTERPRISE_SEARCH_BOT_ENABLED", False),):
-        search_bot.setattr(*off)
-        seen = ask(search_bot, "edr", actor=BOT, email="")
-        assert not seen["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES
-        assert seen["note"].endswith(server.NO_ENTERPRISE_SEARCH_NOTE)
-    search_bot.setattr(server, "ENTERPRISE_SEARCH_BOT_ENABLED", True)
-    search_bot.setitem(server.CLIENTS, "enterprise_search", None)
-    assert not ask(search_bot, "edr", actor=BOT, email="")["names"] & server.ENTERPRISE_SEARCH_TOOL_NAMES
+    out = json.loads(run(server.enterprise_search, "x", signed("enterprise_search", actor=READER,
+                                                              email="r@acme.example")))
+    assert out == {"status": "ok"} and got[-1][2] == {"act_as": "r@acme.example"}
+    # A person without an email is not the bot: refused, nothing sent.
+    out = json.loads(run(server.enterprise_search, "x", signed("enterprise_search", actor=READER, email="")))
+    assert out["status"] == "refused" and len(got) == 1
+    search_bot.setattr(server, "ENTERPRISE_SEARCH_BOT_ENABLED", False)
+    out = json.loads(run(server.enterprise_search, "x", signed("enterprise_search", actor=BOT, email="")))
+    assert out["status"] == "refused" and len(got) == 1
 
 
 def test_service_account_must_be_an_org_email():
@@ -1304,11 +1325,92 @@ def test_service_account_must_be_an_org_email():
         assert not server.may_act_as(bad)
 
 
-def test_service_account_writes_stay_attributed_to_the_bot(search_bot):
-    w = fake_writes(search_bot, "edr")
-    search_bot.setattr(server, "AUTO_ENABLED", True)
-    post = f"New alert {server.os.environ['EDR_CONSOLE_URL']}/alerts/ABCDE12345"
-    seen = ask(search_bot, "edr", actor=BOT, email="", alert_post=post)
-    r = seen["run"]("edr_close_alert", {"alert_ids": ["ABCDE12345"], "verdict": "false_positive",
-                                        "note": "Benign: signed updater, 99% confidence, ticket SEC-1."})
-    assert r["status"] == "ok" and "svc-security" not in w.calls[0][2] and BOT in w.calls[0][2]
+# --- held closes and the context re-check of an Escalate (EDR) -------------------------------------------------------
+
+def test_held_pattern_closes_only_when_released(auto):
+    w = fake_writes(auto, "edr")
+    held = {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE, "confidence": 99,
+            "pattern": "converging_evidence"}
+    first = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(T1))
+    out = first["run"]("edr_close_alert", held)
+    assert out["status"] == "refused" and "held" in out["message"] and w.calls == [] and server._auto_done == {}
+    # A pattern that rests on the EDR's own evidence closes on the first call.
+    second = ask(auto, "edr", actor=BOT, email="", alert_post=edr_post(T2))
+    assert second["run"]("edr_close_alert", {**held, "alert_ids": [T2], "pattern": "os_sealed_system"})[
+        "status"] == "ok"
+    # Jarvis's re-check with release_held_close: the held pattern may close.
+    seen = {}
+
+    def fake_run_specialist(s, question, context, a, request_id, *, note=""):
+        seen.update(run=s.run_tool, note=note)
+        return "ok"
+
+    auto.setattr(server, "run_specialist", fake_run_specialist)
+    auth = signed("ask_edr_specialist", actor=BOT, email="", alert_post=edr_post(T1))
+    assert run(server.ask_edr_specialist, "re-check", "ctx", True, False, auth) == "ok"
+    assert "are released on this request" in seen["note"]
+    assert seen["run"]("edr_close_alert", held)["status"] == "ok"
+    assert [c[1]["alert_ids"] for c in w.calls] == [[T2], [T1]]
+
+
+def test_reassess_is_read_only_and_capped(auto, caplog):
+    w = fake_writes(auto, "edr")
+    seen = {}
+
+    def fake_run_specialist(s, question, context, a, request_id, *, note=""):
+        seen.update(names={t["name"] for t in s.tools}, run=s.run_tool, note=note)
+        return ("*RECOMMENDED DISPOSITION: Benign — 97% confidence*\nTL;DR: Benign on context.\n"
+                "_Re-checked with context: Escalate → Benign._")
+
+    auto.setattr(server, "run_specialist", fake_run_specialist)
+    for actor, email, post in ((BOT, "", edr_post(T1)), (WRITER, EMAIL, "")):
+        with caplog.at_level(logging.INFO, logger="jarvis_tools"):
+            out = run(server.ask_edr_specialist, "re-check", "ctx", False, True,
+                      signed("ask_edr_specialist", actor=actor, email=email, alert_post=post))
+        assert "Benign — 90% confidence" in out and "capped at 90%" in out, actor
+        assert not WRITE_NAMES["edr"] & seen["names"], actor  # no write tool, not even for a writer
+        assert seen["run"]("edr_close_alert", {"alert_ids": [T1], "verdict": "false_positive", "note": NOTE,
+                                               **EDR_P})["status"] == "refused"
+        assert "context re-check of your own Escalate" in seen["note"] and "capped at 90%" in seen["note"]
+    assert w.calls == []
+    assert any('"reassess_capped"' in r.getMessage() for r in caplog.records)
+
+
+def test_reassess_with_release_held_is_refused(auto):
+    called = []
+    auto.setattr(server, "run_specialist", lambda *a, **k: called.append(a) or "ran")
+    out = json.loads(run(server.ask_edr_specialist, "q", "", True, True, signed("ask_edr_specialist")))
+    assert out["status"] == "refused" and "can't be combined" in out["reason"] and called == []
+
+
+def test_cap_reassess_leaves_lower_and_other_verdicts_alone():
+    for reply in ("*RECOMMENDED DISPOSITION: Benign — 85% confidence*", "*RECOMMENDED DISPOSITION: Escalate — 99%*",
+                  "no disposition line"):
+        assert server.cap_reassess(reply, "r", 90) == reply
+    assert "Benign - 90%" in server.cap_reassess("RECOMMENDED DISPOSITION:** Benign - 95%", "r", 90)
+
+
+# --- who's on call ---------------------------------------------------------------------------------------------------
+
+def test_oncall_lookup_unavailable_without_a_reader(clean):
+    assert server.ONCALL_READER is None  # conftest sets no PAGING_READ_* settings
+    out = json.loads(run(server.get_security_oncall, "", signed("get_security_oncall", actor=READER,
+                                                                email="r@acme.example")))
+    assert out["status"] == "unavailable"
+    assert json.loads(run(server.get_security_oncall, "", None))["status"] == "refused"
+
+
+def test_oncall_lookup_for_any_requester_capped_per_thread(clean, caplog):
+    import providers.paging.example as pex
+    reader = pex.oncall_reader_from_env({"PAGING_READ_URL": "https://api.paging.example.test",
+                                         "PAGING_ONCALL_POLICY": "PSECPOL1",
+                                         "PAGING_READ_TOKEN": "test-readonly-key-000000001"})
+    clean.setattr(server, "ONCALL_READER", reader)
+    with caplog.at_level(logging.INFO, logger="jarvis_tools"):
+        outs = [json.loads(run(server.get_security_oncall, "", signed("get_security_oncall", actor=READER,
+                                                                      email="r@acme.example"))) for _ in range(4)]
+    assert [o["status"] for o in outs] == ["not_implemented"] * 3 + ["budget_exceeded"]
+    assert outs[0]["validated"]["policy"] == "PSECPOL1"
+    bad = json.loads(run(server.get_security_oncall, "next friday", signed("get_security_oncall", actor=WRITER)))
+    assert bad["status"] in ("invalid_input", "budget_exceeded")
+    assert any('"tool": "get_security_oncall"' in r.getMessage() for r in caplog.records)

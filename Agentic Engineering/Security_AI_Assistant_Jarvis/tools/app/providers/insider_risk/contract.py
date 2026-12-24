@@ -45,7 +45,14 @@ Read tools
     ``events [{time, action, file_name, file_category, sha256, size_bytes, destination_category, destination_name,
     destination_domain, destination_user_emails, destination_account, destination_user_classification,
     browser_logged_in_user, paste_visible_bytes, paste_total_bytes, file_acquired_from, source_tab_titles,
-    destination_urls, risk_severity}]`` (highest risk first), ``events_truncated``.
+    destination_urls, risk_severity}]`` (highest risk first), ``events_truncated``, ``session_event_count`` (the
+    alert's own event counts, summed), ``events_source`` (``alert``, or ``activity_window``), ``events_complete`` and,
+    when it failed, ``events_fallback_error``. Some platforms return only the ALERTED events for an alert (one of
+    eight, say): when the alert's events come back fewer than ``session_event_count``, the adapter reads the actor's
+    file events over the alert's own time window (padded ``WINDOW_PAD_MS`` each side, the same allowlisted search
+    ``irm_search_events`` runs) and merges them. ``events_complete`` is true only when every one of the alert's events
+    was read; otherwise ``next_step`` says a check that needs every event ("every event went to ...") can't be
+    affirmed, because the unread events are unknown, not clean.
 ``irm_search_events`` -> ``status: ok``, ``events`` (same fields), ``summary {top_destinations, top_actions,
     top_actors, top_file_categories, top_destination_users, top_destination_user_classifications, total_bytes,
     total_paste_visible_bytes}``, ``total_count``, ``truncated``.
@@ -78,9 +85,12 @@ Guardrails an implementation MUST enforce
 Automatic actions (alert-bot posts)
 -----------------------------------
 IDs from links under ``INSIDER_RISK_CONSOLE_URL`` in the alert bot's own post (last path segment). Policy: only
-``irm_close_alert`` with ``mode`` auto, ``disposition`` false_positive or benign_true_positive, ``confidence`` >= 98
-and the id in the allowed set; key ``irm|close|<id>``. ``auto_requester`` names the alert bot; ``auto_payload`` is
-unchanged (confidence is recorded in the note).
+``irm_close_alert`` with ``mode`` auto, ``confidence`` >= 98, and the disposition's one named pattern
+(``AUTO_PATTERNS``): benign_true_positive with ``sanctioned_ai`` (data to a sanctioned AI tool the actor is entitled
+to, from a source the policy allows for that tool, with no personal-account or escalating indicator), or
+false_positive with ``misfire`` (the activity didn't happen as alerted or was misattributed); and the id in the allowed
+set; key ``irm|close|<id>``. ``auto_requester`` names the alert bot; ``auto_payload`` is unchanged (confidence and
+pattern are recorded in the note). The conditions are in the insider risk prompt.
 """
 
 from __future__ import annotations
@@ -98,6 +108,8 @@ DEFAULT_LOOKBACK, MAX_LOOKBACK = 168, 8760
 ALERTS_DEFAULT_PAGE, ALERTS_MAX_PAGE = 25, 50
 MAX_PAGE_NUMBER = 1000
 DEFAULT_EVENTS, MAX_EVENTS = 20, 100
+WINDOW_PAD_MS = 1000  # an alert's begin/end times are to the millisecond; pad so edge events aren't missed
+EVENTS_SOURCES = ("alert", "activity_window")
 EVENTS_DEFAULT_PAGE, EVENTS_MAX_PAGE = 50, 200
 MAX_FILTERS = 25
 
@@ -110,6 +122,8 @@ DISPOSITIONS = ("false_positive", "true_positive", "benign_true_positive", "clos
 DISPOSITION_STATE = {"false_positive": "closed_false_positive", "true_positive": "closed_true_positive",
                      "benign_true_positive": "closed_benign_true_positive", "closed": "closed"}
 AUTO_DISPOSITIONS = ("false_positive", "benign_true_positive")
+#: Each automatic disposition has exactly one named pattern.
+AUTO_PATTERNS = {"benign_true_positive": "sanctioned_ai", "false_positive": "misfire"}
 #: Phrasings an analyst (or a model) uses for each disposition.
 DISPOSITION_ALIASES = {
     "false_positive": "false_positive", "false positive": "false_positive", "fp": "false_positive",
@@ -162,7 +176,10 @@ TOOLS: list[dict] = [
             "Full detail on ONE insider-risk alert: current_state, state_history, state_set_by, risk score and "
             "severity (0-4), risk indicators, the rules that fired, existing analyst notes, the platform's proposed "
             "disposition and summary, and the highest-risk file events (sorted by risk, `events_truncated` flags a "
-            "cut). Each event carries the destination identity (destination_user_emails, destination_account, "
+            "cut). When the platform returns fewer of the alert's events than its own counts (`session_event_count`), "
+            "the tool reads the actor's file events over the alert's time window instead (`events_source`: alert or "
+            "activity_window); `events_complete` is true only when every one of the alert's events was read. Each "
+            "event carries the destination identity (destination_user_emails, destination_account, "
             "destination_user_classification, browser_logged_in_user), paste sizes, file_acquired_from, "
             "source_tab_titles and destination_urls. Call it first for any alert you triage. Read-only."),
         "input_schema": {"type": "object", "properties": {
@@ -265,8 +282,8 @@ def normalise_disposition(raw: Any) -> str | None:
 # --- automatic actions on alert-bot posts ----------------------------------------------------------------------------
 
 AUTO_ID_SHAPE = re.compile(SESSION_ID)
-AUTO_NOTE = ("Automatic close (false_positive or benign_true_positive at 98% or higher, mode auto) is enabled for these "
-             "alert IDs from the post: ")
+AUTO_NOTE = ("Automatic close (named patterns: benign_true_positive with pattern sanctioned_ai or false_positive with "
+             "pattern misfire, at 98% or higher, mode auto) is enabled for these alert IDs from the post: ")
 _NEVER = re.compile(r"(?!)(x)")
 
 
@@ -308,11 +325,18 @@ def extract_session_id(value: Any) -> str:
 
 
 def auto_tools() -> list[dict]:
-    return [{**t, "input_schema": json.loads(json.dumps(t.get("input_schema", {}))),
-             "description": ("AUTOMATIC CLOSE ONLY. Closes an insider-risk alert from the alert bot's post: mode auto, "
-                             "disposition false_positive or benign_true_positive, confidence >= 98. Anything else is "
-                             "refused. " + t["description"])}
-            for t in WRITE_TOOLS]
+    out = []
+    for t in WRITE_TOOLS:
+        schema = json.loads(json.dumps(t.get("input_schema", {})))
+        schema.setdefault("properties", {})["pattern"] = {
+            "type": "string", "enum": sorted(set(AUTO_PATTERNS.values())),
+            "description": "The named pattern: sanctioned_ai (benign_true_positive) or misfire (false_positive)."}
+        out.append({**t, "input_schema": schema,
+                    "description": ("AUTOMATIC CLOSE ONLY. Closes an insider-risk alert from the alert bot's post: "
+                                    "mode auto, confidence >= 98, and either disposition benign_true_positive with "
+                                    "pattern sanctioned_ai or disposition false_positive with pattern misfire. "
+                                    "Anything else is refused. " + t["description"])})
+    return out
 
 
 def auto_check(name: str, args: Any, allowed: frozenset[str]) -> tuple[list[str] | None, str | None]:
@@ -331,13 +355,16 @@ def auto_check(name: str, args: Any, allowed: frozenset[str]) -> tuple[list[str]
             or not conf >= 98:
         return None, ("Automatic close needs mode auto, disposition false_positive or benign_true_positive and "
                       "confidence >= 98.")
+    if str(args.get("pattern", "")).strip().lower() != AUTO_PATTERNS[disposition]:
+        return None, ("Automatic close needs the matching named pattern: sanctioned_ai for benign_true_positive, "
+                      "misfire for false_positive.")
     if not sid or sid not in allowed:
         return None, "Only alert IDs from the alert bot's own post can be closed automatically."
     return [f"irm|close|{sid}"], None
 
 
 def auto_payload(name: str, args: Any) -> dict:
-    """Unchanged: `confidence` is part of the schema and recorded in the note."""
+    """Unchanged: `confidence` and `pattern` are recorded in the note."""
     return args if isinstance(args, dict) else {}
 
 

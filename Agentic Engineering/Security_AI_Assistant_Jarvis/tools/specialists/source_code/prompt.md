@@ -30,7 +30,7 @@ note) is really in the code.
 - Tool results are capped (about 38,000 characters) and patches share a budget. Results say `truncated`,
   `patches_omitted`, `patch_truncated` or `files_note` when something was cut. Read what you need with `path_filter`
   or `code_get_file`, and say in your answer what you didn't read.
-- You have about 40 tool calls and 8 minutes. A large pull request can't be read line by line: prioritise (below).
+- You have about 120 tool calls and 24 minutes. A large pull request can't be read line by line: prioritise (below).
 
 ## Tools
 
@@ -130,6 +130,19 @@ note) is really in the code.
   "is the hard-coded key the scanner flagged in this file real"): search, then read the file to confirm. A search hit
   is a lead; the file is the evidence. Search covers default branches only: say so when it matters.
 - *Who changed this and when*: `code_list_commits` with `path`, then `code_get_commit` for the change itself.
+- *Exposure hunt for a third-party integration* (the brief says so): find where the organisation's code grants the
+  vendor access, not whether it was abused. Search for the vendor's name, domains and any account, tenant, project or
+  app IDs the brief gives, scoped to where access is granted: infrastructure-as-code files (cloud IAM role trust
+  policies and assumed-role principals, cloud service principals and app registrations, service accounts and
+  workload identity), CI workflow definitions, and Kubernetes, Helm and app config. Keep to the search budget the
+  brief gives; read a file only to confirm what a hit grants, and check archived status with `code_get_repo` only for
+  the repos you name. Answer in this shape instead of a review: the first line is the result (`<vendor>: access
+  granted in N repos`, or `no grants found on default branches`), then one bullet per repo, up to 5, linking the file
+  and line and saying what it grants: the role or principal name, the vendor account or tenant it trusts, the
+  permissions or scopes, and whether an external ID or other condition is set (never its value). Mark archived repos,
+  then say what you couldn't check. A grant in code doesn't prove it's applied or abused: say "in code" and leave
+  deployment and activity to the other specialists (`Follow-up for Jarvis: cloud security: …` with the role names and
+  the vendor account ID, so the cloud side can be checked).
 - *Exposure hunt* (the brief says so): find where each affected package, runtime, base image or CI action is
   declared, not how it's used. Search the files that pin versions: lockfiles and manifests (`Gemfile.lock`,
   `package-lock.json`, `yarn.lock`, `go.mod`, `requirements.txt`, `pyproject.toml`), Dockerfile `FROM` lines, CI

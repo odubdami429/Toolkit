@@ -27,7 +27,9 @@ A request moves through it like this:
 
 1. An allowlisted analyst, or the alert pipeline's bot in a bot channel, @-mentions Jarvis in the pinned Slack
    workspace. Hermes receives it over Socket Mode, an outbound connection, so the host has no inbound ports.
-2. The main agent (Claude, with the `SOUL.md` persona) decides which specialists or tools to call.
+2. The main agent (Claude, with the `SOUL.md` persona) decides which specialists or tools to call. For alert
+   triage, app reviews and exposure hunts it follows a Hermes skill, and it runs the internal-context searches
+   (tickets, wiki, enterprise search) itself: no specialist has them.
 3. Every call passes through `jarvis_guard`, which binds the turn to one requester, pins the workspace, and signs the
    call with a per-boot HMAC key (`jarvis_auth`).
 4. jarvis-tools refuses any call without a valid, fresh, unused signature, then applies its gates from the signed
@@ -48,28 +50,47 @@ adapter, `<PREFIX>_BASE_URL` and credentials are all set; otherwise its tools sa
 
 | Domain | Specialist | Tool prefix | Reads | Writes (authorized writers only) |
 |---|---|---|---|---|
-| EDR | `ask_edr_specialist` | `edr_` | alerts, backlog, device inventory, telemetry queries | close alert, hash/path allowlist, hash blocklist, network contain, full scan |
+| EDR | `ask_edr_specialist` | `edr_` | alerts, backlog, device inventory, telemetry queries, application inventory | close alert, hash/path allowlist, hash blocklist, network contain, full scan |
 | Identity provider | `ask_idp_specialist` | `idp_` | users, groups, apps, sign-in/admin audit log | suspend/unsuspend, clear sessions |
 | Productivity suite | `ask_suite_specialist` | `suite_` | directory, activity logs, current OAuth grants | revoke a grant, sign out |
 | Email security | `ask_email_security_specialist` | `email_` | message search, raw message, platform analysis, action status | quarantine/trash/banner/restore, block sender |
 | Brand protection | `ask_brand_protection_specialist` | `brand_` | alerts, URL scans | archive, mark taken down |
-| Insider risk | `ask_insider_risk_specialist` | `irm_` | alerts, file events, sanctioned-AI entitlement (via the IdP) | close an alert with a disposition and note |
-| Cloud security | `ask_cloud_security_specialist` | `cloud_` | issues (risk paths, threat detections, misconfigurations), vulnerability findings, inventory, cloud accounts, detections, the cloud audit trail | none |
+| Insider risk | `ask_insider_risk_specialist` | `irm_` | alerts, file events, sanctioned-AI entitlement (via the IdP: groups or app assignments) | close an alert with a disposition and note |
+| Cloud security | `ask_cloud_security_specialist` | `cloud_` | issues (risk paths, threat detections, misconfigurations), vulnerability findings, inventory, cloud accounts, detections, the cloud audit trail, threat-intel advisory matches | none |
+| SIEM | `ask_siem_specialist` | `siem_` | the product's logs (counts, top values, timeseries, events), the log platform's audit trail, incidents | none |
+| Device management | `ask_mdm_specialist` | `mdm_` | devices, posture and inventory, device history, app hosts, policies, profiles, groups, the restricted-software blocklist | none |
 | Source code | `ask_source_code_specialist` (security engineers and trigger bots only) | `code_` | pull requests with redacted patches, commits, files, code search, repo facts | none |
-| App review | `ask_app_review_specialist` | EDR `edr_app_hosts` | installed applications on managed endpoints (the EDR's application inventory), device lookup, telemetry; tickets, wiki, enterprise search, web | none |
 | Web research | `ask_web_research` | `web_` | public threat intel (Anthropic server-side search/fetch) | none |
 | Ticketing / wiki | direct tools | `search_tickets`, `get_ticket_details`, `search_wiki`, `get_wiki_page_details` | tickets and wiki pages | none |
 | Enterprise search | direct tools | `enterprise_` | internal docs and chat, as the requester (or a reviewed service account on alert-bot requests, if configured) | none |
-| On-call paging | direct tool | `page_` | none | `page_security_oncall`: one alert on a dedicated on-call service |
+| On-call paging | direct tools | `page_` | `get_security_oncall`: who's on each level of the security escalation policy (optional, its own read-only key) | `page_security_oncall`: one alert on a dedicated on-call service |
 
 Each contract documents its tools' return envelopes, the guardrails an implementation must enforce, the credential
 scope it needs and, where the domain has one, its automatic-action policy for alert-bot posts.
 
+**Alert triage.** EDR, identity provider, email security, brand protection and insider risk alerts follow a Hermes
+skill per domain (`hermes/skills/<domain>-alert-triage/`): triage first, then context. Jarvis runs the internal
+searches and any prerequisite (device management for a laptop), the domain specialist triages and lists at most 3
+open questions outside its system, up to 3 other specialists answer only those (read-only), and Jarvis's own
+`*Jarvis:*` line can only make the outcome more cautious. Automatic closes and archives need a named benign pattern
+the server checks; a pattern that leans on other specialists' context is held until Jarvis re-checks it, and an EDR
+Escalate whose questions all came back clean gets a read-only re-check capped at 90%.
+
+**App review.** The alert pipeline's installed-apps report (and "is this app OK?") follows the `app-review` skill:
+Jarvis gates the risk itself, asks the EDR which devices have each risky app and whether it ran, looks for approvals
+in tickets, the wiki and enterprise search, and asks device management what the app really is and whether its
+blocklist already covers it.
+
 **Exposure hunts.** "Are we affected by CVE-…?", a vendor advisory, a blog link, or a threat-intel post from the alert
 pipeline starts an exposure hunt: a Hermes skill (`hermes/skills/exposure-hunt/SKILL.md`) that calls web research and
-cloud security first (plus the identity provider, app review and source code specialists when they apply), then an
-EDR fleet hunt with the fixed versions found, and replies with one verdict per vulnerability (*Affected*, *Present,
-version unconfirmed*, *No evidence found*, *Hunt incomplete*; never "not affected").
+cloud security first (plus the identity provider, device management and source code specialists when they apply;
+source code also checks where our code grants a compromised third-party vendor access), then an EDR fleet hunt with
+the fixed versions found, and replies with one verdict per vulnerability (*Affected*, *Present, version unconfirmed*,
+*No evidence found*, *Hunt incomplete*; never "not affected").
+
+**Concurrency.** `hermes/config.yaml` registers jarvis-tools as one MCP server entry per specialist (plus one for the
+direct tools), because Hermes runs one call per entry at a time across every Slack session: different specialists run
+in parallel, and one person's slow EDR hunt doesn't queue everyone else's identity lookups.
 
 ### Implementing an adapter
 
@@ -193,8 +214,14 @@ Use these for an egress allowlist and for product IP allowlists (with `nat_publi
   `production.cloudflare.docker.com`) or an ECR mirror; PyPI (`pypi.org`, `files.pythonhosted.org`) when building
   jarvis-tools.
 - AWS APIs: Secrets Manager, SSM, `ssmmessages`, `ec2messages`, CloudWatch Logs.
-- Each enabled adapter's API hosts: the `<PREFIX>_BASE_URL` values in `org.env`, plus any fixed endpoints your
-  adapter calls (token endpoints, regional API hosts); document them in the adapter.
+- Each enabled adapter's API hosts: the `<PREFIX>_BASE_URL` values in `org.env` (and `PAGING_READ_URL` for the on-call
+  lookup), plus any fixed endpoints your adapter calls (token endpoints, regional API hosts); document them in the
+  adapter.
+
+The reverse direction matters too: specialists that judge an IP read your own egress addresses (web proxy, automation
+platform, MDM cloud, this NAT's `nat_public_ip`) from `tools/specialists/corporate_egress.md`, so a proxy address a
+product flags as foreign isn't called unexplained. Copy `corporate_egress.example.md` to it and fill it in, and put a
+one-line summary in `ORG_EGRESS_SUMMARY` (org.env) for SOUL.md.
 
 ## Tests
 

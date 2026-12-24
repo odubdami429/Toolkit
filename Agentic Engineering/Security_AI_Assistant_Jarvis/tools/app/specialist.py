@@ -25,9 +25,9 @@ MODEL = "claude-opus-5-5"
 EFFORT = "high"          # Opus 5.5 defaults to medium; triage is intelligence-sensitive
 MAX_TOKENS = 16000       # non-streaming request; keeps each call under the SDK's HTTP timeout
 MAX_RESULT_CHARS = 40000  # Hermes spills larger tool results to disk, where the model can't read them
-WALL_CLOCK_S = 480        # default per specialist run; every Specialist.wall_clock_s must stay inside the Hermes MCP
-                          # tool timeout (hermes/config.yaml mcp_servers.jarvis_tools.timeout, 660 s) with room to spare
-MAX_WALL_CLOCK_S = 600    # the longest any specialist may run (EDR: fleet-wide telemetry hunts); tests pin the Hermes
+WALL_CLOCK_S = 1440       # default per specialist run; every Specialist.wall_clock_s must stay inside the Hermes MCP
+                          # tool timeout (hermes/config.yaml mcp_servers.*.timeout, 1980 s) with room to spare
+MAX_WALL_CLOCK_S = 1800   # the longest any specialist may run (EDR: fleet-wide telemetry hunts); tests pin the Hermes
                           # timeouts and the jarvis_auth skew window to it
 
 log = logging.getLogger("jarvis_tools")
@@ -41,10 +41,9 @@ class Specialist:
     prompt: str
     tools: list[dict]
     run_tool: Callable[..., dict]
-    max_iterations: int = 50
-    # run_tool takes act_as=<requester email> (tools that act as the requester, e.g. enterprise search)
-    acts_as_requester: bool = False
-    # Tools that return internal content (enterprise search, tickets, wiki). Their results feed the web-query screen.
+    max_iterations: int = 150
+    # Tools that return internal content (host and user names, cloud resources). Their results feed the web-query
+    # screen.
     internal_tools: frozenset[str] = frozenset()
     # How long one run may take. The EDR specialist gets MAX_WALL_CLOCK_S: a 14-day fleet hunt can need minutes when
     # the telemetry back end is slow, and edr_query sizes its waits from what's left of this (run_budget).
@@ -128,6 +127,28 @@ def run_specialist(spec: Specialist, question: str, context: str, actor: str, re
         return _run_specialist(spec, question, context, actor, request_id, note=note)
 
 
+# Internal context is Jarvis's job: no specialist has ticket, wiki or enterprise search tools. Jarvis runs those searches
+# itself and passes the results in a specialist's context under a line starting with this marker, up to the next line
+# that starts "Context from other specialists" or the end. Those tokens count as internal for the web-query screen,
+# like an internal tool's result, not as part of the public brief, so a web query copied from them is flagged.
+INTERNAL_CONTEXT_MARKER = "Internal context (from Jarvis"
+_OTHER_CONTEXT_MARKER = "Context from other specialists"
+
+
+def split_internal(text: str) -> tuple[str, str]:
+    """(public part, internal part) of a brief: the internal part is every Jarvis internal-context section."""
+    public, internal = [], []
+    inside = False
+    for line in (text or "").splitlines():
+        stripped = line.lstrip("*_ ")
+        if stripped.startswith(INTERNAL_CONTEXT_MARKER):
+            inside = True
+        elif stripped.startswith(_OTHER_CONTEXT_MARKER) or line.strip() == "</context>":
+            inside = False
+        (internal if inside else public).append(line)
+    return "\n".join(public), "\n".join(internal)
+
+
 def _run_specialist(spec: Specialist, question: str, context: str, actor: str, request_id: str, *,
                     note: str = "") -> str:
     started = time.monotonic()
@@ -144,7 +165,8 @@ def _run_specialist(spec: Specialist, question: str, context: str, actor: str, r
     code_runs = 0     # code_execution steps (the web tools' dynamic filtering runs code server-side)
     web_flagged = 0
     response = None
-    seen_public, seen_internal = _tokens(brief), set()
+    public_brief, internal_brief = split_internal(brief)
+    seen_public, seen_internal = _tokens(public_brief), _tokens(internal_brief)
 
     for iteration in range(1, spec.max_iterations + 1):
         if time.monotonic() - started > spec.wall_clock_s:

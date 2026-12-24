@@ -313,6 +313,15 @@ def _search_events(c: ExampleClient, args: dict) -> dict:
     return not_implemented("cloud_search_events", **v)
 
 
+def _advisory_matches(c: ExampleClient, args: dict) -> dict:
+    aid = platform_id(c, args.get("advisory_id"), "advisory_id")
+    rows = integer(args, "rows", contract.DEFAULT_ADVISORY_ROWS, 1, contract.MAX_ADVISORY_ROWS)
+    # TODO: call your vendor API: read the advisory's own match queries (never its prose), run each one as the platform
+    # stored it (the model supplies no filter), and summarise: per-type counts and scan times, then per query its
+    # total, window, top values and the newest `rows` rows (command lines masked) or matched entities.
+    return not_implemented("cloud_get_advisory_matches", advisory_id=aid, rows=rows)
+
+
 _DISPATCH: dict[str, Callable[[ExampleClient, dict], dict]] = {
     "cloud_search_issues": _search_issues,
     "cloud_get_issue": _get_issue,
@@ -322,6 +331,7 @@ _DISPATCH: dict[str, Callable[[ExampleClient, dict], dict]] = {
     "cloud_list_accounts": _list_accounts,
     "cloud_search_detections": _search_detections,
     "cloud_search_events": _search_events,
+    "cloud_get_advisory_matches": _advisory_matches,
 }
 assert frozenset(_DISPATCH) == TOOL_NAMES
 

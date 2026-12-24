@@ -35,8 +35,8 @@ for envf in /run/jarvis/hermes.env "$H/managed/.env" "$ORG"; do
 done
 # Credential separation: security-tool credentials go to jarvis-tools only, never into the Hermes container.
 # The generic per-domain credential names jarvis-secrets writes, plus anything that looks like a token or key.
-PREFIXES='(EDR|IDP|SUITE|EMAIL_SECURITY|BRAND_PROTECTION|INSIDER_RISK|TICKETING|ENTERPRISE_SEARCH|CLOUD_SECURITY|SOURCE_CODE|PAGING)'
-TOOLCRED="^(${PREFIXES}_(API_TOKEN|USERNAME|CLIENT_ID|CLIENT_SECRET|KEY_ID|PRIVATE_KEY_B64)|[A-Z0-9_]*_(API_TOKEN|CLIENT_SECRET)|[A-Z0-9_]*_PRIVATE_KEY[A-Z0-9_]*)="
+PREFIXES='(EDR|IDP|SUITE|EMAIL_SECURITY|BRAND_PROTECTION|INSIDER_RISK|TICKETING|ENTERPRISE_SEARCH|CLOUD_SECURITY|SIEM|MDM|SOURCE_CODE|PAGING)'
+TOOLCRED="^(${PREFIXES}_(API_TOKEN|USERNAME|CLIENT_ID|CLIENT_SECRET|KEY_ID|PRIVATE_KEY_B64)|PAGING_READ_TOKEN|[A-Z0-9_]*_(API_TOKEN|CLIENT_SECRET)|[A-Z0-9_]*_PRIVATE_KEY[A-Z0-9_]*)="
 if grep -Eq "$TOOLCRED" /run/jarvis/hermes.env; then
   fail "a security-tool credential is in /run/jarvis/hermes.env: $(grep -Eo "$TOOLCRED" /run/jarvis/hermes.env | tr -d = | tr '\n' ' ')"
 fi
@@ -100,7 +100,10 @@ from utils import fast_safe_load  # the YAML loader the gateway uses, so this pa
 c = fast_safe_load(open("/c.yaml"))
 p = c.get("plugins", {})
 s = c["platforms"]["slack"]["extra"]
-m = (c.get("mcp_servers") or {}).get("jarvis_tools") or {}
+m = c.get("mcp_servers") or {}
+# The jarvis-tools entries, one per specialist plus jarvis_tools (config.yaml; jarvis_guard JARVIS_TOOLS_SERVERS).
+JT = {"jarvis_tools", "jarvis_edr", "jarvis_idp", "jarvis_suite", "jarvis_email_security", "jarvis_brand_protection",
+      "jarvis_insider_risk", "jarvis_cloud_security", "jarvis_siem", "jarvis_mdm", "jarvis_source_code", "jarvis_web"}
 checks = {
     "plugins.enabled has jarvis_guard": "jarvis_guard" in (p.get("enabled") or []),
     "plugins.disabled is empty": not p.get("disabled"),
@@ -114,10 +117,12 @@ checks = {
     "channels need an @-mention": all(s.get(k) is True for k in ("require_mention", "thread_require_mention", "strict_mention")),
     "no free-response channels": not s.get("free_response_channels"),
     "allow_bots only in the managed .env": "allow_bots" not in s,
-    "only the jarvis_tools MCP server": set((c.get("mcp_servers") or {}).keys()) == {"jarvis_tools"},
-    "jarvis_tools points at the jarvis-tools container": str(m.get("url", "")).startswith("http://jarvis-tools:8080/"),
-    "MCP sampling off": (m.get("sampling") or {}).get("enabled") is False,
-    "MCP elicitation off": (m.get("elicitation") or {}).get("enabled") is False,
+    "only the jarvis-tools MCP servers": set(m) == JT,
+    "every MCP server points at the jarvis-tools container":
+        all(str((v or {}).get("url", "")).startswith("http://jarvis-tools:8080/") for v in m.values()),
+    "MCP sampling off": all(((v or {}).get("sampling") or {}).get("enabled") is False for v in m.values()),
+    "MCP elicitation off": all(((v or {}).get("elicitation") or {}).get("enabled") is False for v in m.values()),
+    "every MCP server lists its tools": all(((v or {}).get("tools") or {}).get("include") for v in m.values()),
 }
 bad = [k for k, ok in checks.items() if not ok]
 sys.exit("config check failed: " + "; ".join(bad) if bad else 0)

@@ -76,9 +76,16 @@ Guardrails an implementation MUST enforce
 Automatic actions (alert-bot posts)
 -----------------------------------
 IDs from links under ``BRAND_PROTECTION_CONSOLE_URL`` in the alert bot's own post (last path segment). Policy: only
-``brand_update_alert`` with ``state`` archived, ``mode`` auto, ``verdict`` false_positive, ``confidence`` >= 98 and the
-alert id in the allowed set; key ``brand|archive|<id>``. ``auto_requester`` names the alert bot; ``auto_payload`` is
-unchanged (confidence is recorded on the comment).
+``brand_update_alert`` with ``state`` archived, ``mode`` auto, ``verdict`` false_positive, ``confidence`` >= 98, one
+named benign pattern from ``AUTO_PATTERNS`` (``pattern``; the facts each needs are in the brand protection prompt) and
+the alert id in the allowed set; key ``brand|archive|<id>``. ``auto_requester`` names the alert bot; ``auto_payload``
+is unchanged (confidence and pattern are recorded on the comment).
+
+Named patterns: ``settled_asset`` (the asset is already resolved: parked, dead or taken down, with no live threat),
+``unrelated_business`` (a real, unrelated business whose name only resembles the brand, with no contact with the
+organisation: Jarvis's email security and EDR checks, gathered before the review, both show none), and
+``already_reviewed`` (an analyst already dispositioned this same asset as benign, per internal context or the
+platform's own alert history).
 """
 
 from __future__ import annotations
@@ -313,8 +320,9 @@ def check_scan_url(raw: Any, label: str = "url") -> str:
 # --- automatic actions on alert-bot posts ----------------------------------------------------------------------------
 
 AUTO_ID_SHAPE = re.compile(ALERT_ID)
-AUTO_NOTE = ("Automatic archive (false positive at 98% or higher, mode auto) is enabled for these alert IDs from the "
-             "post: ")
+AUTO_PATTERNS = ("settled_asset", "unrelated_business", "already_reviewed")
+AUTO_NOTE = ("Automatic archive (false positive at 98% or higher under a named pattern, mode auto) is enabled for these "
+             "alert IDs from the post: ")
 _NEVER = re.compile(r"(?!)(x)")
 
 
@@ -357,11 +365,18 @@ def extract_alert_id(value: Any) -> str:
 
 
 def auto_tools() -> list[dict]:
-    return [{**t, "input_schema": json.loads(json.dumps(t.get("input_schema", {}))),
-             "description": ("AUTOMATIC ARCHIVE ONLY. Archives a brand-protection alert from the alert bot's post as "
-                             "a false positive: state archived, mode auto, verdict false_positive, confidence >= 98. "
-                             "Anything else is refused. " + t["description"])}
-            for t in WRITE_TOOLS]
+    out = []
+    for t in WRITE_TOOLS:
+        schema = json.loads(json.dumps(t.get("input_schema", {})))
+        schema.setdefault("properties", {})["pattern"] = {
+            "type": "string", "enum": list(AUTO_PATTERNS),
+            "description": "The automatic-archive named pattern this archive meets."}
+        out.append({**t, "input_schema": schema,
+                    "description": ("AUTOMATIC ARCHIVE ONLY. Archives a brand-protection alert from the alert bot's "
+                                    "post as a false positive under a named pattern (" + ", ".join(AUTO_PATTERNS)
+                                    + "): state archived, mode auto, verdict false_positive, confidence >= 98, and "
+                                    "`pattern`. Anything else is refused. " + t["description"])})
+    return out
 
 
 def auto_check(name: str, args: Any, allowed: frozenset[str]) -> tuple[list[str] | None, str | None]:
@@ -378,13 +393,15 @@ def auto_check(name: str, args: Any, allowed: frozenset[str]) -> tuple[list[str]
         return None, "Alert-bot requests may only archive automatically."
     if str(args.get("mode", "")).strip().lower() != "auto" or verdict != "false_positive" or not conf >= 98:
         return None, "Automatic archive needs mode auto, verdict false_positive and confidence >= 98."
+    if str(args.get("pattern", "")).strip().lower() not in AUTO_PATTERNS:
+        return None, f"Automatic archive needs a named pattern: {' or '.join(AUTO_PATTERNS)}."
     if not aid or aid not in allowed:
         return None, "Only alert IDs from the alert bot's own post can be archived automatically."
     return [f"brand|archive|{aid}"], None
 
 
 def auto_payload(name: str, args: Any) -> dict:
-    """Unchanged: `confidence` is part of the schema and recorded on the comment."""
+    """Unchanged: `confidence` and `pattern` are recorded on the comment."""
     return args if isinstance(args, dict) else {}
 
 

@@ -45,6 +45,7 @@ def test_names_and_parameters():
         "cloud_search_detections": {"since_hours", "severity", "search", "resource", "actor_ip", "rule", "issue_id",
                                     "limit"},
         "cloud_search_events": {"since_hours", "actor", "actor_ip", "resource", "event_name", "origin", "limit"},
+        "cloud_get_advisory_matches": {"advisory_id", "rows"},
     }
     for t in ex.TOOLS:
         assert "Read-only" in t["description"], t["name"]
@@ -139,3 +140,16 @@ def test_run_tool_never_raises():
                 r = run(name, args, client=c)
                 assert isinstance(r, dict) and isinstance(r.get("status"), str), (name, args)
                 json.dumps(r)
+
+
+def test_advisory_matches_takes_only_an_advisory():
+    v = run("cloud_get_advisory_matches", {"advisory_id": "adv-2026-235", "rows": 999})["validated"]
+    assert v == {"advisory_id": "adv-2026-235", "rows": contract.MAX_ADVISORY_ROWS}
+    v = run("cloud_get_advisory_matches", {"advisory_id": f"{CONSOLE}/threat-center/adv-2026-235"})["validated"]
+    assert v["advisory_id"] == "adv-2026-235" and v["rows"] == contract.DEFAULT_ADVISORY_ROWS
+    for bad in ({}, {"advisory_id": ""}, {"advisory_id": "https://evil.example.test/adv-2026-235"},
+                {"advisory_id": "a b"}):
+        assert run("cloud_get_advisory_matches", bad)["status"] == "invalid_input", bad
+    # The model can't hand the platform a query of its own.
+    t = contract.tool("cloud_get_advisory_matches")
+    assert set(t["input_schema"]["properties"]) == {"advisory_id", "rows"}

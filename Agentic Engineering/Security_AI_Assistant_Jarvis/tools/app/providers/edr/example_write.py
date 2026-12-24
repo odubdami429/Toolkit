@@ -36,6 +36,7 @@ auto_tools = contract.auto_tools
 auto_check = contract.auto_check
 auto_payload = contract.auto_payload
 auto_requester = contract.auto_requester
+AUTO_HELD_PATTERNS = contract.AUTO_HELD_PATTERNS
 
 NOT_IMPLEMENTED_NEXT_STEP = "Say this action isn't implemented in this deployment; nothing was changed."
 _SHA1 = re.compile(r"[0-9a-f]{40}", re.ASCII)

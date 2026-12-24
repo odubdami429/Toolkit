@@ -1,10 +1,14 @@
 # Specialist prompts
 
 Each folder here holds the system prompt for one Jarvis specialist, named for what it does (`edr`, `idp`,
-`productivity_suite`, `email_security`, `brand_protection`, `insider_risk`, `cloud_security`, `source_code`,
-`app_review`, `web_research`), never for a product. `app_review` has no domain of its own: it uses the EDR adapter's
-application inventory, device lookup and telemetry query, so its optional addendum is keyed on the EDR provider
-(`app_review/providers/<EDR_PROVIDER>.md`, for example the exact telemetry query for "did this app run").
+`productivity_suite`, `email_security`, `brand_protection`, `insider_risk`, `cloud_security`, `siem`, `mdm`,
+`source_code`, `web_research`), never for a product. The Mac app review is no longer a specialist: Jarvis runs it
+itself with the `app-review` skill (`hermes/skills/app-review/`), calling the EDR, device management and web research
+specialists for what they hold.
+
+No specialist has ticket, wiki or enterprise search tools: Jarvis runs those searches itself and passes the results in
+the specialist's `context` under a line starting `Internal context (from Jarvis` (`specialist.INTERNAL_CONTEXT_MARKER`).
+The prompts read that section wherever they need internal history.
 
 ## How a prompt is composed
 
@@ -15,6 +19,12 @@ The server (`tools/app/server.py`) builds a specialist's system prompt at startu
    it relies on all come from there.
 2. `<domain>/providers/<adapter>.md` (optional): an addendum for the configured adapter (`<PREFIX>_PROVIDER` in
    `org.env`). If the file exists, it is appended after the domain prompt; if not, the domain prompt stands alone.
+3. `corporate_egress.md` (optional, one file for all of them): the organisation's own egress addresses (web proxy,
+   zero-trust client, automation platforms, the MDM's cloud, Jarvis's NAT). It is appended to every specialist that
+   judges an IP in a person's or a host's activity (EDR, identity provider, productivity suite, insider risk, cloud
+   security, SIEM, device management), so a proxy address a product flags as foreign isn't read as unexplained. Copy
+   `corporate_egress.example.md` and fill it in; without it nothing is appended. Keep the short list in `SOUL.md`'s
+   alert-triage section in step with it.
 
 Both files are rendered with `{{NAME}}` placeholders from `tools/app/org.py`. The allowed names are `ORG_NAME`,
 `ORG_EMAIL_DOMAIN`, `ORG_EMAIL_DOMAINS`, `ORG_DOMAINS`, `ORG_SECURITY_TEAM`, `ALERT_BOT_NAME` and

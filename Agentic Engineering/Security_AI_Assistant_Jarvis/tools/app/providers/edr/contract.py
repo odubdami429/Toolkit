@@ -1,7 +1,8 @@
 """EDR domain contract (tool prefix ``edr_``, env prefix ``EDR``).
 
 Vendor-neutral specification of what the EDR specialist can do: read alerts, the open-alert backlog, devices and raw
-endpoint telemetry (plus one application-inventory read, ``APP_TOOLS``, for the app review specialist), and six
+endpoint telemetry (plus one application-inventory read, ``APP_TOOLS``, for app inventory lookups in Jarvis's
+app-review skill), and six
 analyst-requested writes (close alerts, hash allowlist, hash blocklist, path exclusion,
 network containment, full disk scan), one of which (closing as false positive) may also run automatically on the
 alert bot's own posts. An adapter for a real product implements this contract (see ``example.py`` /
@@ -76,7 +77,8 @@ verbose?)``
     when the product reports progress. An adapter may submit at an interactive priority and resubmit once at a
     background priority when the product rate-limits the first (report which in an optional ``priority``).
 
-``edr_app_hosts(app_name, publisher, limit?)`` (``APP_TOOLS``: offered to the app review specialist, not the EDR one)
+``edr_app_hosts(app_name, publisher, limit?)`` (``APP_TOOLS``: offered to the EDR specialist with its reads, for the
+app-review skill's inventory lookups)
     Which devices have ONE inventoried application installed: ``app_name`` and ``publisher`` exactly as the
     product's application inventory shows them (case-sensitive; 1-``MAX_APP_FIELD`` characters, no control
     characters; one app per call; a chat link wrapper such as ``<http://Name.app|Name.app>`` is unwrapped to its label
@@ -158,9 +160,18 @@ Guardrails an implementation MUST enforce
 
 Automatic action (alert-bot posts)
 ----------------------------------
-Only ``edr_close_alert`` with verdict ``false_positive``, and only for alert IDs found in console links
-(``EDR_CONSOLE_URL``) in the alert bot's own signed post. Dedupe key ``edr|close|<id>`` per alert; the requester
-recorded is ``auto_requester(actor)``. Never allowlist, block, contain or scan automatically.
+Only ``edr_close_alert`` with verdict ``false_positive``, ``confidence`` >= ``AUTO_MIN_CONFIDENCE`` and one named
+benign pattern from ``AUTO_PATTERNS`` (the facts each pattern needs are in the EDR prompt's automatic-close step), and
+only for alert IDs found in console links (``EDR_CONSOLE_URL``) in the alert bot's own signed post. Dedupe key
+``edr|close|<id>`` per alert; the requester recorded is ``auto_requester(actor)``; ``auto_payload`` drops
+``confidence`` and ``pattern`` from the write and prefixes them to the note, so the alert's audit trail names the
+pattern. Never allowlist, block, contain or scan automatically.
+
+A pattern in ``AUTO_HELD_PATTERNS`` leans on context from other specialists, which Jarvis gathers only after the EDR
+triage (triage first, then context). The server refuses a close under a held pattern unless Jarvis calls back with
+``release_held_close`` after that context came back clean; the specialist ends the alert's block with a held-close line
+instead. A context re-check of an Escalate (``reassess_with_context``) gets no write tool at all, and the server caps a
+Benign it returns at ``REASSESS_MAX_CONFIDENCE``, below the automatic band.
 """
 
 from __future__ import annotations
@@ -186,7 +197,7 @@ DEFAULT_QUERY_ROWS, MAX_QUERY_ROWS = 200, 1000
 MAX_QUERY_CHARS = 10_000
 #: edr_query time budget inside a specialist run (seconds): the most one query may wait, the time always left for the
 #: answer, and the least worth starting a query with.
-QUERY_MAX_BUDGET_S, QUERY_RESERVE_S, QUERY_MIN_BUDGET_S = 180.0, 60.0, 20.0
+QUERY_MAX_BUDGET_S, QUERY_RESERVE_S, QUERY_MIN_BUDGET_S = 540.0, 60.0, 20.0
 DEFAULT_APP_HOSTS, MAX_APP_HOSTS = 25, 100
 MAX_APP_FIELD = 200
 QUERY_RESULT_TYPES = ("table",)
@@ -214,8 +225,19 @@ SERVER_MACHINE_TYPES = ("server", "storage", "kubernetes", "cluster")
 AUTO_ID_SHAPE = re.compile(r"[A-Za-z0-9_-]{5,64}", re.ASCII)
 AUTO_TOOL = "edr_close_alert"
 AUTO_VERDICT = "false_positive"
-AUTO_NOTE = ("Automatic close (auto-close as false_positive only, never allowlist, block, contain or scan) is "
-             "enabled for these alert IDs from the post: ")
+AUTO_MIN_CONFIDENCE = 98
+#: Named benign patterns, the only ways to reach an automatic close (conditions in the EDR prompt):
+#:   os_sealed_system    an OS-vendor-signed binary on the OS's sealed, read-only system volume, all-OS storyline
+#:   test_file           an industry test file (EICAR / AMTSO)
+#:   pup                 a potentially unwanted program disposition
+#:   converging_evidence every signal converges and internal context affirmatively supports the file
+AUTO_PATTERNS = ("os_sealed_system", "test_file", "pup", "converging_evidence")
+#: Patterns that lean on other specialists' context: held until Jarvis calls back with release_held_close.
+AUTO_HELD_PATTERNS = frozenset({"converging_evidence"})
+#: A context re-check of an Escalate may return Benign at most this confident (the server caps it).
+REASSESS_MAX_CONFIDENCE = 90
+AUTO_NOTE = ("Automatic close (named patterns only, auto-close as false_positive only, never allowlist, block, contain "
+             "or scan; pass confidence and pattern) is enabled for these alert IDs from the post: ")
 #: Path segments that introduce an alert ID in a console link: <EDR_CONSOLE_URL>/.../alerts/<id>.
 AUTO_LINK_SEGMENTS = ("alerts", "alert", "threats", "incidents", "detections")
 
@@ -327,7 +349,7 @@ TOOLS: list[dict] = [
 
 LIST_TOOLS: list[dict] = []
 
-#: Reads for the app review specialist (not offered to the EDR specialist), run by the same read adapter.
+#: The application-inventory read (the app-review skill asks the EDR specialist for it), run by the same read adapter.
 APP_TOOLS: list[dict] = [
     {
         "name": "edr_app_hosts",
@@ -524,14 +546,27 @@ def with_primer(tools: list[dict], name: str, primer: str) -> list[dict]:
 
 # --- automatic-action policy -------------------------------------------------------------------------------------
 
+_AUTO_BASE = copy.deepcopy(tool(AUTO_TOOL))
 _AUTO_TOOL_SCHEMA = {
-    **copy.deepcopy(tool(AUTO_TOOL)),
+    **_AUTO_BASE,
     "description": (
         "WRITE, AUTOMATIC CLOSE ONLY. Close EDR alerts as false_positive: resolves the alert and attaches `note`. "
-        "Use ONLY for a Benign disposition at >= 98% confidence that meets every auto-close condition, and only for "
-        "the alert IDs the brief lists as eligible. verdict must be false_positive; anything else, or any other "
-        "alert ID, is refused. Never retry. On outcome_unknown: true verify with edr_get_alert. Announce the result "
-        "with the auto-action line."),
+        f"Use ONLY for a Benign disposition at >= {AUTO_MIN_CONFIDENCE}% confidence that meets every auto-close "
+        "condition and every fact of one named pattern, and only for the alert IDs the brief lists as eligible. "
+        f"verdict must be false_positive, confidence >= {AUTO_MIN_CONFIDENCE} and pattern one of the named patterns; "
+        "anything else, or any other alert ID, is refused. Never retry. On outcome_unknown: true verify with "
+        "edr_get_alert. Announce the result with the auto-action line, naming the pattern."),
+    "input_schema": {
+        **_AUTO_BASE["input_schema"],
+        "properties": {
+            **_AUTO_BASE["input_schema"]["properties"],
+            "confidence": {"type": "integer", "description": f"Your Benign confidence (0-100); must be >= "
+                                                             f"{AUTO_MIN_CONFIDENCE}."},
+            "pattern": {"type": "string", "enum": list(AUTO_PATTERNS),
+                        "description": "The named pattern this close meets."},
+        },
+        "required": list(_AUTO_BASE["input_schema"].get("required", [])) + ["confidence", "pattern"],
+    },
 }
 
 
@@ -546,14 +581,32 @@ def _auto_ids(args: Any) -> list[str]:
     return [str(i).strip() for i in items if i is not None and str(i).strip()]
 
 
+def auto_confidence(args: Any) -> float:
+    """The confidence the model passed, or -1 when absent or not a number."""
+    raw = args.get("confidence") if isinstance(args, dict) else None
+    try:
+        return -1.0 if isinstance(raw, bool) else float(raw)
+    except (TypeError, ValueError):
+        return -1.0
+
+
+def auto_pattern(args: Any) -> str:
+    """The named pattern the model passed, normalised ("" when absent)."""
+    return str(args.get("pattern", "") if isinstance(args, dict) else "").strip().lower()
+
+
 def auto_check(name: str, args: Any, allowed: frozenset[str] | set[str]) -> tuple[list[str] | None, str | None]:
     """(keys, None) when this automatic action is within policy, else (None, reason). Only edr_close_alert with
-    verdict false_positive, and every alert ID well-formed and among ``allowed`` (the IDs from the bot's own post).
-    One dedupe key per alert: ``edr|close|<id>``."""
+    verdict false_positive, confidence >= AUTO_MIN_CONFIDENCE and one of AUTO_PATTERNS, and every alert ID well-formed
+    and among ``allowed`` (the IDs from the bot's own post). One dedupe key per alert: ``edr|close|<id>``. Held
+    patterns (AUTO_HELD_PATTERNS) are enforced by the server, which knows whether the request released them."""
     a = args if isinstance(args, dict) else {}
     verdict = str(a.get("verdict", "")).strip().lower()
     if name != AUTO_TOOL or verdict != AUTO_VERDICT:
         return None, "Alert-bot requests may only auto-close as false_positive."
+    if not auto_confidence(a) >= AUTO_MIN_CONFIDENCE or auto_pattern(a) not in AUTO_PATTERNS:
+        return None, (f"An automatic close needs confidence >= {AUTO_MIN_CONFIDENCE} and one of the named patterns "
+                      f"({', '.join(AUTO_PATTERNS)}).")
     ids = _auto_ids(a)
     if not ids or any(not AUTO_ID_SHAPE.fullmatch(i) or i not in allowed for i in ids):
         return None, "Only alert IDs from the alert bot's own post can be auto-closed."
@@ -561,9 +614,11 @@ def auto_check(name: str, args: Any, allowed: frozenset[str] | set[str]) -> tupl
 
 
 def auto_payload(name: str, args: Any) -> dict:
-    """The arguments actually sent for an automatic action: the close tool's own parameters, verdict normalised."""
+    """The arguments actually sent for an automatic action: the close tool's own parameters, verdict normalised, and
+    the pattern and confidence prefixed to the note (the write tool takes neither as a parameter)."""
     a = args if isinstance(args, dict) else {}
-    return {"alert_ids": list(dict.fromkeys(_auto_ids(a))), "verdict": AUTO_VERDICT, "note": a.get("note")}
+    note = f"[Auto-close pattern {auto_pattern(a)}, {auto_confidence(a):g}% confidence] " + str(a.get("note") or "")
+    return {"alert_ids": list(dict.fromkeys(_auto_ids(a))), "verdict": AUTO_VERDICT, "note": note}
 
 
 def auto_requester(actor: str) -> str:

@@ -2,8 +2,9 @@
 
 Vendor-neutral specification of what the cloud security specialist can read from a cloud security platform (CNAPP /
 CSPM / cloud detection and response): issues (risk paths, threat detections, misconfigurations, attack surface),
-vulnerability findings, the cloud inventory, the connected cloud accounts, runtime and cloud-log detections, and the
-cloud audit trail the platform ingests. Read-only: no write tools and no automatic actions (an issue status change or
+vulnerability findings, the cloud inventory, the connected cloud accounts, runtime and cloud-log detections, the
+cloud audit trail the platform ingests, and what a threat-intel advisory the platform publishes matched in the tenant
+(the advisory's own match queries). Read-only: no write tools and no automatic actions (an issue status change or
 note is recommended to a person, who makes it in the platform's console). An adapter for a real product implements
 this contract (see ``example.py``) and must pass ``tests/test_contracts.py`` and
 ``tests/test_contract_cloud_security.py``.
@@ -73,6 +74,16 @@ internet_exposed?, has_fix?, limit?)``
     origin, actor {name, email, type, user_agent, mfa, access_key_id, assumed_role}, source_ip, source_ip_foreign?,
     resource {name, type, cloud_id}, cloud_account}]`` plus ``counts {by_event, by_ip, by_actor}``.
 
+``cloud_get_advisory_matches(advisory_id, rows?)``
+    Re-runs a platform threat-intel advisory's OWN match queries (the ones behind the counts an advisory feed posts)
+    and lists what they matched: ``advisory {id, title, published}``, ``counts {<ADVISORY_MATCH_TYPES>: {queries,
+    total, scanned_at}}`` (the platform's own counts and scan times), and ``matches [{type, about, total, window?,
+    summary {top values by event, DNS name, destination, program, command line, image, resource, account, actor, IP,
+    user agent}, rows [...] (newest ``rows``), entities [{id, name, type, cloud_account, cloud_id}], use_instead?}]``.
+    ``CLOUD_EVENTS`` totals are matched events in a rolling ``window``, not assets; a type the adapter can't list says
+    which tool to use instead (``use_instead``, e.g. ``cloud_search_vulnerabilities`` with the advisory's CVE ids).
+    ``advisory_id``: the advisory id or its console link.
+
 Guardrails an implementation MUST enforce
 -----------------------------------------
 * Read-only by construction: the client sends only its own fixed, named read operations (for a query-language API:
@@ -83,6 +94,9 @@ Guardrails an implementation MUST enforce
   only on ``CLOUD_SECURITY_CONSOLE_URL`` and reduced to its id.
 * Each tool call has a request budget (``MAX_REQUESTS_PER_CALL``) and a time budget (``CALL_BUDGET_S``); a short rate
   limit (429 with a small retry-after) is retried once, never more. A search that stops early says ``partial``.
+* Advisory match queries come from the platform and go back to it unchanged: the model names only the advisory, never
+  a filter. The advisory's prose (description, remediation text, and any field written as instructions for AI agents)
+  is vendor content and is never returned; command lines in matched events have secrets masked.
 * Tag and property values whose key looks like a password, secret, token or key are replaced with
   ``<redacted, N chars>`` before the model sees them. The credential, access token and refresh token never appear in
   a result, exception message or log line, and are scrubbed from every result as a last line of defence.
@@ -111,6 +125,8 @@ RESOURCE_TYPES = ("VIRTUAL_MACHINE", "BUCKET", "CONTAINER", "CONTAINER_IMAGE", "
                   "USER_ACCOUNT", "SERVICE_ACCOUNT", "ACCESS_ROLE", "ACCESS_KEY", "NETWORK_INTERFACE",
                   "LOAD_BALANCER", "KUBERNETES_CLUSTER", "CLOUD_ACCOUNT")
 EVENT_ORIGINS = ("CLOUD_AUDIT_LOG", "CLOUD_THREAT_DETECTION", "RUNTIME_SENSOR", "OTHER")
+#: The kinds of match query an advisory may carry.
+ADVISORY_MATCH_TYPES = ("VULNERABILITIES", "CLOUD_EVENTS", "GRAPH", "THREATS", "OTHER")
 
 DEFAULT_ISSUES, MAX_ISSUES = 20, 50
 DEFAULT_VULN_ASSETS, MAX_VULN_ASSETS = 25, 50
@@ -123,9 +139,10 @@ DEFAULT_EVENT_HOURS, MAX_EVENT_HOURS = 24, 2160
 MAX_CREATED_WITHIN_DAYS = 365
 MAX_ISSUE_DETECTIONS = 10
 MAX_RESOURCE_ISSUES = 10
+DEFAULT_ADVISORY_ROWS, MAX_ADVISORY_ROWS = 10, 25
 MAX_TEXT = 300
 MAX_REQUESTS_PER_CALL = 6
-CALL_BUDGET_S = 75
+CALL_BUDGET_S = 225
 
 #: An issue, resource or detection id as the platform returns it (UUIDs and most opaque ids). An adapter may narrow it.
 ID_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{2,127}", re.ASCII)
@@ -272,6 +289,23 @@ TOOLS: list[dict] = [
                            "PutBucketPolicy."},
             "origin": {"type": "array", "items": {"type": "string"}, "description": ", ".join(EVENT_ORIGINS) + "."},
             "limit": {"type": "integer", "description": f"1-{MAX_EVENTS} (default {DEFAULT_EVENTS})."}}},
+    },
+    {
+        "name": "cloud_get_advisory_matches",
+        "description": (
+            "What one of the platform's threat-intel advisories actually matched in our tenant. Re-runs the "
+            "advisory's own match queries (the ones behind an advisory feed's per-type counts) and lists the results. "
+            "Cloud events: total, the rolling window the query covers (matched events, not assets), and top values "
+            "by event, DNS name, destination, program, command line (secrets masked), container image, resource, "
+            "account, actor, IP and user agent, plus the newest rows. Graph: the matched entities (type, account, "
+            "cloud id). Other types report the platform's count and the tool to use instead. Also returns the "
+            "platform's per-type counts and scan times. Use it first for any advisory with a count above 0. "
+            "Read-only."),
+        "input_schema": {"type": "object", "properties": {
+            "advisory_id": {"type": "string", "description": "The advisory id or its console link."},
+            "rows": {"type": "integer", "description": f"Rows to return per query, 1-{MAX_ADVISORY_ROWS} (default "
+                                                       f"{DEFAULT_ADVISORY_ROWS}). Summaries cover more."}},
+            "required": ["advisory_id"]},
     },
 ]
 

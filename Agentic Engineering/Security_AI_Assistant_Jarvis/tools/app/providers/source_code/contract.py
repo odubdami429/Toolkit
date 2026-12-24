@@ -119,7 +119,7 @@ MAX_RESULT_CHARS = 38_000
 MAX_QUERY_CHARS = 256
 MAX_PATH_CHARS = 1_000
 MAX_REQUESTS_PER_CALL = 10
-CALL_BUDGET_S = 75
+CALL_BUDGET_S = 225
 #: Permissions a minted token may ask for, each at read only.
 READ_PERMISSIONS = ("contents", "metadata", "pull_requests")
 
